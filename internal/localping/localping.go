@@ -11,6 +11,7 @@ package localping
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -27,8 +28,15 @@ const (
 
 // Spec 是本机正向探测目标的解析结果。
 type Spec struct {
-	// V6 为 true 时探测走 IPv6（local6/@ipv6），否则走 IPv4。
+	// V6 为 true 时探测走 IPv6（local6/@ipv6 或 local6://），否则走 IPv4。
 	V6 bool
+	// AutoFamily 为 true 时不限定地址族（local:// 自定义目标，IPv4/IPv6 自动选择）。
+	AutoFamily bool
+	// CustomHost 非空时表示自定义本机正向探测目标主机（域名或 IP，经 local:///local4:///local6:// 指定）。
+	CustomHost string
+	// RelayRTT 为 true 时（local+rtt:///local4+rtt:///local6+rtt://）在 TCP 建连后发送轻量请求并等待首字节/EOF，
+	// 以穿透中转/转发入口机本地握手，测量到后端节点的真实端到端延迟。
+	RelayRTT bool
 	// Port 是 tcp/http 探测端口；未显式给出时为默认 "80"。icmp 恒为空。
 	Port string
 	// Path 是 http 探测的 path+query（含前导 "/"），icmp/tcp 恒为空。
@@ -46,6 +54,16 @@ func selectorFamily(token string) (v6 bool, ok bool) {
 	return false, false
 }
 
+// isRelayRTTSelector 识别漏写 "://" 的 +rtt 自定义选择器（大小写不敏感），
+// 防止 local4+rtt:443、[local6+rtt]:443、http://local4+rtt/ 等被当作普通外部目标透传给 agent。
+func isRelayRTTSelector(token string) bool {
+	switch strings.ToLower(token) {
+	case "local+rtt", "local4+rtt", "local6+rtt":
+		return true
+	}
+	return false
+}
+
 // ParseTarget 解析延迟监测任务目标。
 //
 // 返回的 isLocal 为 true 表示目标主机位锚定了本机选择器，应走服务端正向探测；
@@ -61,6 +79,11 @@ func ParseTarget(pingType, target string) (spec Spec, isLocal bool, err error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return Spec{}, false, fmt.Errorf("target is empty")
+	}
+	if scheme, rest, hasScheme := splitLeadingScheme(target); hasScheme {
+		if v6, autoFamily, relayRTT, ok := customSchemeFamily(scheme); ok {
+			return parseCustomLocalTarget(pingType, v6, autoFamily, relayRTT, rest, target)
+		}
 	}
 	switch pingType {
 	case "icmp":
@@ -125,6 +148,9 @@ func parseICMPTarget(target string) (Spec, bool, error) {
 	if v6, ok := selectorFamily(target); ok {
 		return Spec{V6: v6}, true, nil
 	}
+	if isRelayRTTSelector(target) {
+		return Spec{}, false, fmt.Errorf("+rtt local selector requires '://' and tcp ping tasks: %q", target)
+	}
 	_, rest, _ := splitLeadingScheme(target)
 	authority, _ := splitAuthorityAndTail(rest)
 	// 选择器 token 误写在 '@' 两侧（local4@127.0.0.1、foo@local4 等）→ 报错。
@@ -133,7 +159,10 @@ func parseICMPTarget(target string) (Spec, bool, error) {
 	}
 	// 主机位是选择器但带端口/路径/scheme 等多余语法（http://local4、
 	// local4:80、local4/?u=http://x 等）→ 明确语法错误而非静默回退。
-	if selectorHostOf(target) != "" {
+	if tok := selectorHostOf(target); tok != "" {
+		if isRelayRTTSelector(tok) {
+			return Spec{}, false, fmt.Errorf("missing '://' in +rtt custom local target: %q", target)
+		}
 		return Spec{}, false, fmt.Errorf(
 			"icmp local probe target must be a bare %q/%q/%q/%q selector without port or path: %q",
 			selectorV4, selectorV4Alt, selectorV6, selectorV6Alt, target)
@@ -231,11 +260,29 @@ func parseHTTPTarget(target string) (Spec, bool, error) {
 	if err := validatePort(port); err != nil {
 		return Spec{}, false, err
 	}
-	// 借一个合法 host 让 net/url 校验并提取 path/query（选择器 token 本身
-	// 无法通过 bracket-host 的 IP 字面量校验，因此不解析原始 authority）。
-	u, err := url.Parse("http://127.0.0.1" + tail)
+	pathAndQuery, err := parseHTTPTail(tail)
 	if err != nil {
 		return Spec{}, false, fmt.Errorf("invalid local probe URL %q: %w", target, err)
+	}
+	return Spec{V6: v6, Port: port, Path: pathAndQuery}, true, nil
+}
+
+// parseHTTPTail 校验并提取 HTTP 探测目标的 path+query。
+// 在调用 url.Parse 前显式拒绝任何 ASCII 控制字符或裸空格（<=0x20 或 0x7f），
+// 避免 url.Parse 放行裸空格（如 /health check 自动转义或 ?q=a b 原样落入 RawQuery）
+// 导致前后端选择器状态失配与非法 HTTP 请求行。
+func parseHTTPTail(tail string) (string, error) {
+	for i := 0; i < len(tail); i++ {
+		b := tail[i]
+		if b <= 0x20 || b == 0x7f {
+			return "", fmt.Errorf("URL path/query/fragment contains invalid whitespace or control byte 0x%02x", b)
+		}
+	}
+	// 借一个合法 host 让 net/url 校验 path/#fragment 百分号转义并提取 path/query
+	// （选择器 token 本身无法通过 bracket-host 的 IP 字面量校验，因此不解析原始 authority）。
+	u, err := url.Parse("http://127.0.0.1" + tail)
+	if err != nil {
+		return "", err
 	}
 	pathAndQuery := u.EscapedPath()
 	if pathAndQuery == "" {
@@ -244,7 +291,7 @@ func parseHTTPTarget(target string) (Spec, bool, error) {
 	if u.RawQuery != "" {
 		pathAndQuery += "?" + u.RawQuery
 	}
-	return Spec{V6: v6, Port: port, Path: pathAndQuery}, true, nil
+	return pathAndQuery, nil
 }
 
 // rejectMisplacedSelector 对称拦截 '@' 两侧误写的本机选择器 token。
@@ -271,7 +318,7 @@ func rejectMisplacedSelector(authority string) error {
 		return nil
 	}
 	for _, seg := range segs {
-		if _, ok := selectorFamily(seg); ok {
+		if _, ok := selectorFamily(seg); ok || isRelayRTTSelector(seg) {
 			return fmt.Errorf("local selector %q must not be used as userinfo: %q", seg, authority)
 		}
 		if _, _, isLocal, err := splitLocalHostPort(seg); err != nil || isLocal {
@@ -342,7 +389,7 @@ func selectorHostOf(target string) string {
 			if cut := strings.Index(rest, ":"); cut >= 0 {
 				rest = rest[:cut]
 			}
-			if _, ok := selectorFamily(rest); ok {
+			if _, ok := selectorFamily(rest); ok || isRelayRTTSelector(rest) {
 				return rest
 			}
 			return ""
@@ -351,7 +398,7 @@ func selectorHostOf(target string) string {
 	} else if i := strings.Index(s, ":"); i >= 0 {
 		s = s[:i]
 	}
-	if _, ok := selectorFamily(s); ok {
+	if _, ok := selectorFamily(s); ok || isRelayRTTSelector(s) {
 		return s
 	}
 	return ""
@@ -371,6 +418,9 @@ func splitLocalHostPort(s string) (v6 bool, port string, isLocal bool, err error
 			if cut := strings.IndexAny(rest, ":/?#"); cut >= 0 {
 				rest = rest[:cut]
 			}
+			if isRelayRTTSelector(rest) {
+				return false, "", true, fmt.Errorf("missing '://' in +rtt custom local target %q", s)
+			}
 			if fam, ok := selectorFamily(rest); ok {
 				return fam, "", true, fmt.Errorf("invalid bracketed local selector %q", s)
 			}
@@ -378,6 +428,9 @@ func splitLocalHostPort(s string) (v6 bool, port string, isLocal bool, err error
 		}
 		inner := s[1:end]
 		rest := s[end+1:]
+		if isRelayRTTSelector(inner) {
+			return false, "", true, fmt.Errorf("missing '://' in +rtt custom local target %q", s)
+		}
 		fam, ok := selectorFamily(inner)
 		if !ok {
 			return false, "", false, nil // 真正的 IPv6 字面量等，按外部目标处理。
@@ -403,6 +456,9 @@ func splitLocalHostPort(s string) (v6 bool, port string, isLocal bool, err error
 	if i := strings.IndexAny(s[offset:], ":/?#"); i >= 0 {
 		cut := offset + i
 		if s[cut] != ':' {
+			if isRelayRTTSelector(s[:cut]) {
+				return false, "", true, fmt.Errorf("missing '://' in +rtt custom local target %q", s)
+			}
 			if _, ok := selectorFamily(s[:cut]); ok {
 				return false, "", true, fmt.Errorf("local selector %q must not carry path/query: %q", s[:cut], s)
 			}
@@ -410,6 +466,9 @@ func splitLocalHostPort(s string) (v6 bool, port string, isLocal bool, err error
 		}
 		host = s[:cut]
 		port = s[cut+1:]
+		if isRelayRTTSelector(host) {
+			return false, "", true, fmt.Errorf("missing '://' in +rtt custom local target %q", s)
+		}
 		if strings.IndexAny(port, ":/?#") >= 0 {
 			if _, ok := selectorFamily(host); ok {
 				return false, "", true, fmt.Errorf("local selector %q has invalid port suffix %q", host, port)
@@ -422,6 +481,9 @@ func splitLocalHostPort(s string) (v6 bool, port string, isLocal bool, err error
 			}
 			return false, "", false, nil
 		}
+	}
+	if isRelayRTTSelector(host) {
+		return false, "", true, fmt.Errorf("missing '://' in +rtt custom local target %q", s)
 	}
 	fam, ok := selectorFamily(host)
 	if !ok {
@@ -444,4 +506,181 @@ func validatePort(port string) error {
 		return fmt.Errorf("port %q out of range 1-65535", port)
 	}
 	return nil
+}
+
+func customSchemeFamily(scheme string) (v6, autoFamily, relayRTT, ok bool) {
+	switch scheme {
+	case "local":
+		return false, true, false, true
+	case "local4":
+		return false, false, false, true
+	case "local6":
+		return true, false, false, true
+	case "local+rtt":
+		return false, true, true, true
+	case "local4+rtt":
+		return false, false, true, true
+	case "local6+rtt":
+		return true, false, true, true
+	}
+	return false, false, false, false
+}
+
+func parseCustomLocalTarget(pingType string, v6, autoFamily, relayRTT bool, rest, target string) (Spec, bool, error) {
+	if relayRTT && pingType != "tcp" {
+		return Spec{}, false, fmt.Errorf("+rtt custom local scheme is only supported for tcp ping tasks: %q", target)
+	}
+	authority, tail := splitAuthorityAndTail(rest)
+	if strings.Contains(authority, "@") {
+		return Spec{}, false, fmt.Errorf("custom local probe target does not support userinfo: %q", target)
+	}
+	host, port, bracketed, err := splitCustomHostPort(authority, target)
+	if err != nil {
+		return Spec{}, false, err
+	}
+	if addr, addrErr := netip.ParseAddr(host); addrErr == nil {
+		if bracketed != addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return Spec{}, false, fmt.Errorf("invalid IP address %q in custom local probe target %q", host, target)
+		}
+		if !autoFamily && addr.Is6() != v6 {
+			return Spec{}, false, fmt.Errorf("address %q family does not match custom local scheme in %q", host, target)
+		}
+		if _, err := ValidatePublicProbeIP(addr.String(), addr.Is6()); err != nil {
+			return Spec{}, false, fmt.Errorf("custom local probe target IP rejected in %q: %w", target, err)
+		}
+		autoFamily = false
+		v6 = addr.Is6()
+	} else if err := validateCustomHostname(host); err != nil {
+		return Spec{}, false, fmt.Errorf("invalid host %q in custom local probe target %q: %w", host, target, err)
+	}
+
+	switch pingType {
+	case "icmp":
+		if port != "" || tail != "" {
+			return Spec{}, false, fmt.Errorf("icmp custom local probe target must not carry port or path: %q", target)
+		}
+		return Spec{V6: v6, AutoFamily: autoFamily, CustomHost: host}, true, nil
+	case "tcp":
+		if tail != "" {
+			return Spec{}, false, fmt.Errorf("tcp custom local probe target must not carry path or query: %q", target)
+		}
+		if port == "" {
+			port = defaultTCPPort
+		}
+		if err := validatePort(port); err != nil {
+			return Spec{}, false, err
+		}
+		return Spec{V6: v6, AutoFamily: autoFamily, CustomHost: host, RelayRTT: relayRTT, Port: port}, true, nil
+	default:
+		if port == "" {
+			port = defaultTCPPort
+		}
+		if err := validatePort(port); err != nil {
+			return Spec{}, false, err
+		}
+		pathAndQuery, err := parseHTTPTail(tail)
+		if err != nil {
+			return Spec{}, false, fmt.Errorf("invalid custom local probe URL %q: %w", target, err)
+		}
+		return Spec{V6: v6, AutoFamily: autoFamily, CustomHost: host, Port: port, Path: pathAndQuery}, true, nil
+	}
+}
+
+func splitCustomHostPort(authority, target string) (host, port string, bracketed bool, err error) {
+	if authority == "" {
+		return "", "", false, fmt.Errorf("custom local probe target missing host: %q", target)
+	}
+	if strings.HasPrefix(authority, "[") {
+		end := strings.IndexByte(authority, ']')
+		if end < 0 {
+			return "", "", false, fmt.Errorf("invalid bracketed host in custom local probe target %q", target)
+		}
+		inner := authority[1:end]
+		after := authority[end+1:]
+		addr, parseErr := netip.ParseAddr(inner)
+		if parseErr != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return "", "", false, fmt.Errorf("bracketed host must be a plain IPv6 literal in %q", target)
+		}
+		if after != "" {
+			if !strings.HasPrefix(after, ":") || len(after) == 1 {
+				return "", "", false, fmt.Errorf("invalid port suffix in custom local probe target %q", target)
+			}
+			port = after[1:]
+		}
+		return inner, port, true, nil
+	}
+	if strings.ContainsAny(authority, "[]") {
+		return "", "", false, fmt.Errorf("unexpected bracket in custom local probe target %q", target)
+	}
+	colons := strings.Count(authority, ":")
+	if colons == 1 {
+		cut := strings.IndexByte(authority, ':')
+		host = authority[:cut]
+		port = authority[cut+1:]
+		if host == "" || port == "" {
+			return "", "", false, fmt.Errorf("invalid host:port in custom local probe target %q", target)
+		}
+	} else if colons > 1 {
+		return "", "", false, fmt.Errorf("IPv6 literal in custom local probe target must use brackets: %q", target)
+	} else {
+		host = authority
+	}
+	if strings.ContainsAny(host, " \t\r\n") {
+		return "", "", false, fmt.Errorf("invalid host whitespace in custom local probe target %q", target)
+	}
+	return host, port, false, nil
+}
+
+func isReservedCustomHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "local", "local4", "local6", "local+rtt", "local4+rtt", "local6+rtt",
+		"@ipv4", "@ipv6", "localhost":
+		return true
+	}
+	return false
+}
+
+func validateCustomHostname(host string) error {
+	if len(host) == 0 || len(host) > 253 {
+		return fmt.Errorf("hostname length out of range 1-253")
+	}
+	if isReservedCustomHost(host) {
+		return fmt.Errorf("reserved hostname %q is not allowed", host)
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if !isValidDNSLabel(label) {
+			return fmt.Errorf("invalid DNS label %q", label)
+		}
+	}
+	if isAllDigits(labels[len(labels)-1]) {
+		return fmt.Errorf("top-level or single-label hostname %q must not be all-numeric", host)
+	}
+	return nil
+}
+
+func isValidDNSLabel(label string) bool {
+	n := len(label)
+	if n == 0 || n > 63 || label[0] == '-' || label[n-1] == '-' {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := label[i]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

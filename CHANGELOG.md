@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.7.0] - 2026-12-04
+
+### Added
+
+- **本机正向探测支持自定义目标**：延迟监测任务目标新增支持 `local://`（自动双栈，优先 IPv4；纯 IPv6 宿主机建议显式使用 `local6://`）、`local4://`（仅 IPv4）与 `local6://`（仅 IPv6）指定自定义域名或公网单播 IP，覆盖 ICMP、TCP 与 HTTP 探测。
+- **TCP 中转入口端到端穿透测速（`+rtt`）**：新增 `local+rtt://`、`local4+rtt://`、`local6+rtt://` 选择器（仅限 TCP 协议），建连后发送轻量探测请求并等待首字节响应或对端静默关闭，穿透转发入口本地握手以测量真实端到端 RTT，并自动拦截写阶段失败或读阶段零字节重置（RST）导致的死后端假活。
+- **管理后台四模式探测选择器**：`/admin` 延迟监测弹窗升级为四模式与二级控制栏联动，支持在「本机自定义目标」下切换地址族（自动 / IPv4 / IPv6）与 `+rtt` 穿透模式，切换探测协议时自动恢复默认端口/路径并清理不兼容标记。
+
+### Changed
+
+- **自定义目标安全边界与并发调度加固**：强制 `local*://` 下 IPv6 字面量使用 `[...]` 方括号包裹，创建期即校验公网单播 IP、RFC 1123 域名与保留词，并拦截漏写 `//` 的 `local*+rtt` 异常选择器以防误透传探针；自定义域名 HTTP 探测自动补齐 `Host` 请求头；DNS 解析与探测拨号共享单次 3 秒总超时预算，且同任务绑定多节点时对自定义目标合并执行单次探测（仅占 1 个全局并发槽）。
+
 ## [v1.6.2] - 2026-11-25
 
 ### Added
@@ -40,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **探测方式选择器**：`/admin` 延迟监测弹窗新增「探测方式」下拉选项，支持节点反向 Ping、本机直连 IPv4、本机直连 IPv6 三选一。
 - **权限回退与任务生命周期修复**：ICMP 探测需 `CAP_NET_RAW` 权限，权限不足时自动回退 Linux 非特权 datagram ICMP（仍失败时给出一次性授权提示）；删除监测任务时先取消在途探测并刷盘待写队列，再清除指标历史，避免孤儿数据复活。
 
-[Unreleased]: https://github.com/dorokuma/komari/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/dorokuma/komari/compare/v1.7.0...HEAD
+[v1.7.0]: https://github.com/dorokuma/komari/compare/v1.6.2...v1.7.0
 [v1.6.2]: https://github.com/dorokuma/komari/compare/1.6.1-r1...v1.6.2
 [1.6.1-r1]: https://github.com/dorokuma/komari/compare/1.6.1...1.6.1-r1

@@ -381,17 +381,6 @@ function newEnv(initial) {
 	form.__target = input;
 	form.__trigger = makeEl("button");
 	form.__trigger.role = "combobox";
-	form.querySelector = function (sel) {
-		if (sel === 'input[name="ping_target"]') { return form.__target; }
-		if (sel === 'button[role="combobox"]') { return form.__trigger; }
-		return null;
-	};
-	form.querySelectorAll = function (sel) {
-		if (sel === 'input:not([type="hidden"])') { return [input]; }
-		return [];
-	};
-	holder.parentElement = form;
-	form.parentElement = makeEl("div");
 	var env = { input: input, form: form };
 	env.bar = function () {
 		var kids = form.children;
@@ -402,6 +391,28 @@ function newEnv(initial) {
 		}
 		return null;
 	};
+	env.customBar = function () {
+		var kids = form.children;
+		for (var i = 0; i < kids.length; i++) {
+			if (kids[i].getAttribute("data-komari-localping-custom-bar") === "1") {
+				return kids[i];
+			}
+		}
+		return null;
+	};
+	form.querySelector = function (sel) {
+		if (sel === 'input[name="ping_target"]') { return form.__target; }
+		if (sel === 'button[role="combobox"]') { return form.__trigger; }
+		if (sel === '[data-komari-localping-bar]') { return env.bar(); }
+		if (sel === '[data-komari-localping-custom-bar]') { return env.customBar(); }
+		return null;
+	};
+	form.querySelectorAll = function (sel) {
+		if (sel === 'input:not([type="hidden"])') { return [input]; }
+		return [];
+	};
+	form.appendChild(holder);
+	form.parentElement = makeEl("div");
 	env.findButton = function (mode) {
 		var b = env.bar();
 		if (!b) { return null; }
@@ -413,10 +424,38 @@ function newEnv(initial) {
 		}
 		return null;
 	};
+	env.findFamilyButton = function (fam) {
+		var cb = env.customBar();
+		if (!cb) { return null; }
+		for (var i = 0; i < cb.children.length; i++) {
+			if (cb.children[i].getAttribute("data-custom-family") === fam) {
+				return cb.children[i];
+			}
+		}
+		return null;
+	};
+	env.rttButton = function () {
+		var cb = env.customBar();
+		if (!cb) { return null; }
+		for (var i = 0; i < cb.children.length; i++) {
+			if (cb.children[i].getAttribute("data-custom-rtt") === "1") {
+				return cb.children[i];
+			}
+		}
+		return null;
+	};
 	env.fireChange = function () {
 		for (var i = 0; i < __observers.length; i++) {
 			__observers[i]();
 		}
+	};
+	env.setType = function (t) {
+		form.__trigger.textContent = t;
+		env.fireChange();
+	};
+	env.typeInput = function (v) {
+		input.value = v;
+		input.dispatchEvent(makeEvent("input"));
 	};
 	env.click = function (mode) {
 		var btn = env.findButton(mode);
@@ -425,68 +464,168 @@ function newEnv(initial) {
 		}
 		btn.dispatchEvent(makeEvent("click"));
 	};
+	env.clickFamily = function (fam) {
+		var btn = env.findFamilyButton(fam);
+		if (!btn) {
+			throw new Error("family button " + fam + " missing");
+		}
+		btn.dispatchEvent(makeEvent("click"));
+	};
+	env.clickRTT = function () {
+		var btn = env.rttButton();
+		if (!btn) {
+			throw new Error("rtt button missing");
+		}
+		if (!btn.disabled) {
+			btn.dispatchEvent(makeEvent("click"));
+		}
+	};
 	__envs.push(env);
 	return env;
 }
 `
 
-// localPingSelectorDOMDriver 断言「探测方式」选择器的行为闭环：
-// 每种初始 Target 值经 detectMode 反推的模式必须正确高亮在
-// data-active-mode 上；点击「节点反向 Ping（原版）」后，本机选择器值
-// 必须被清空并聚焦（避免高亮「节点反向 Ping」却把 local4/local6 提交
-// 到后端），外部地址必须原样保留不聚焦。
-// 覆盖 RFC 3986 前导 scheme 剥离与 path/query 内嵌 :// 不被误判成顶层
-// scheme（local4/a?next=http://x、http://[local6]:8080/a?next=http://x、
-// http://example.com/cb?u=http://local4），以及 '@' 分隔的 userinfo
-// （http://user@ipv4.example.com/ 不误判 @ipv4 选择器）。
-// 与 Go ParseTarget 严格对齐的负例同样按 agent 反推：非 http:// 顶层
-// scheme（https://local4/）、userinfo 段内的选择器 token（foo@local4）
-// 与未闭合方括号主机段（[local6）——三者后端必拒收，UI 不得误高亮。
+// localPingSelectorDOMDriver 断言「探测方式」选择器的前后端 100% 语法对等与 UI 联动闭环：
+//  1. 节点选择器与自定义目标正负例（RFC 3986 顶层 scheme、/?# 内嵌 ://、userinfo 拦截、
+//     无方括号 IPv6:port 拦截、静态私网/保留/文档段 IP 拦截、保留词与 RFC 1123 域名校验、
+//     端口 1..65535 范围校验，以及 [local4]:80、[local6]foo、local4:99999、local4:、local4+rtt:443 收紧）；
+//  2. 点击 agent 对合法 v4/v6/custom 目标与激活态裸 local*:// 前缀执行清空聚焦，对初始非法串保留原样；
+//  3. 点击 custom 包裹外部目标或填入 local://，退格到裸 local*:// 保持子栏展开，切 Type 自动增删恢复
+//     lastPort/lastTail 并自动剥离/禁用非 TCP 的 +rtt。
 const localPingSelectorDOMDriver = `
+function assertEq(tag, got, want) {
+	if (got !== want) {
+		throw new Error("[" + tag + "] got " + JSON.stringify(got) + ", want " + JSON.stringify(want));
+	}
+}
+
 function verify() {
 	var cases = [
+		// 节点直连选择器正例
 		{ value: "local4/a?next=http://x", mode: "v4", clearOnAgent: true },
 		{ value: "local4:8080?x=http://y", mode: "v4", clearOnAgent: true },
 		{ value: "http://[local6]:8080/a?next=http://x", mode: "v6", clearOnAgent: true },
+		{ value: "local6:8443", mode: "v6", clearOnAgent: true },
+		// 节点直连选择器收紧负例
 		{ value: "http://example.com/cb?u=http://local4", mode: "agent", clearOnAgent: false },
 		{ value: "http://user@ipv4.example.com/", mode: "agent", clearOnAgent: false },
 		{ value: "https://local4/", mode: "agent", clearOnAgent: false },
 		{ value: "foo@local4", mode: "agent", clearOnAgent: false },
-		{ value: "[local6", mode: "agent", clearOnAgent: false }
+		{ value: "[local6", mode: "agent", clearOnAgent: false },
+		{ value: "[local4]:80", mode: "agent", clearOnAgent: false },
+		{ value: "[local6]foo", mode: "agent", clearOnAgent: false },
+		{ value: "local4:99999", mode: "agent", clearOnAgent: false },
+		{ value: "local4:", mode: "agent", clearOnAgent: false },
+		{ value: "local4+rtt:443", mode: "agent", clearOnAgent: false },
+		{ value: "http://local4/%zz", mode: "agent", clearOnAgent: false },
+		// 自定义目标正例
+		{ value: "local://relay.example.com:8443", mode: "custom", clearOnAgent: true },
+		{ value: "local4://constructor:80", mode: "custom", clearOnAgent: true },
+		{ value: "local4://relay.example.com:8443/healthz?x=1", mode: "custom", clearOnAgent: true },
+		{ value: "local6://[2606:4700:4700::1111]:443", mode: "custom", clearOnAgent: true },
+		{ value: "local6://[2606:4700:4700::1111]", mode: "custom", clearOnAgent: true },
+		{ value: "local://1.1.1.1:80", mode: "custom", clearOnAgent: true },
+		{ value: "local4+rtt://relay.example.com:9443", mode: "custom", clearOnAgent: true },
+		{ value: "local6+rtt://[2606:4700:4700::1111]:9443", mode: "custom", clearOnAgent: true },
+		// 自定义目标负例（与 ParseTarget / ValidatePublicProbeIP 100% 对等）
+		{ value: "local://", mode: "agent", clearOnAgent: false },
+		{ value: "local4+rtt://relay.example.com:9443/path", mode: "agent", clearOnAgent: false },
+		{ value: "local4://user@relay.example.com:8443", mode: "agent", clearOnAgent: false },
+		{ value: "local6://2606:4700:4700::1111", mode: "agent", clearOnAgent: false },
+		{ value: "local6://2606:4700:4700::1111:443", mode: "agent", clearOnAgent: false },
+		{ value: "local4://[2606:4700:4700::1111]:443", mode: "agent", clearOnAgent: false },
+		{ value: "local6://1.1.1.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://127.0.0.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://100.64.0.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://192.0.2.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://198.51.100.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://203.0.113.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[fe80::1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[2001:db8::1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[64:ff9b::1.1.1.1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[2002:101:101::1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[2001::1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local6://[::ffff:1.1.1.1]:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://localhost:80", mode: "agent", clearOnAgent: false },
+		{ value: "local://local4:80", mode: "agent", clearOnAgent: false },
+		{ value: "local://127.1:80", mode: "agent", clearOnAgent: false },
+		{ value: "local://bad_host.example.com:80", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com:0", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com:65536", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com/%zz", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com/100%", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com/#%2", mode: "agent", clearOnAgent: false },
+		{ value: "local4://relay.example.com/ok?q=a b", mode: "agent", clearOnAgent: false }
 	];
 	for (var i = 0; i < cases.length; i++) {
 		var c = cases[i];
 		var env = newEnv(c.value);
 		env.fireChange();
 		var bar = env.bar();
-		if (!bar) {
-			throw new Error("[" + c.value + "] selector bar not mounted");
+		var cbar = env.customBar();
+		if (!bar || !cbar) {
+			throw new Error("[" + c.value + "] selector bar or custom sub-bar not mounted");
 		}
-		var got = bar.getAttribute("data-active-mode");
-		if (got !== c.mode) {
-			throw new Error("[" + c.value + "] mode = " + got + ", want " + c.mode);
-		}
+		assertEq(c.value + ":mode", bar.getAttribute("data-active-mode"), c.mode);
+		assertEq(c.value + ":subbar", cbar.getAttribute("data-visible"), c.mode === "custom" ? "1" : "0");
 		env.input.focused = false;
 		env.click("agent");
 		if (c.clearOnAgent) {
-			if (env.input.value !== "") {
-				throw new Error("[" + c.value + "] agent click left value = " + env.input.value + ", want cleared");
-			}
-			if (!env.input.focused) {
-				throw new Error("[" + c.value + "] agent click did not focus the input");
-			}
-			if (env.bar().getAttribute("data-active-mode") !== "agent") {
-				throw new Error("[" + c.value + "] agent click did not activate agent mode");
-			}
+			assertEq(c.value + ":cleared", env.input.value, "");
+			assertEq(c.value + ":focused", env.input.focused, true);
+			assertEq(c.value + ":agentMode", bar.getAttribute("data-active-mode"), "agent");
+			assertEq(c.value + ":subbarHidden", cbar.getAttribute("data-visible"), "0");
 		} else {
-			if (env.input.value !== c.value) {
-				throw new Error("[" + c.value + "] agent click changed external target to " + env.input.value + ", want kept");
-			}
-			if (env.input.focused) {
-				throw new Error("[" + c.value + "] agent click unexpectedly focused the input");
-			}
+			assertEq(c.value + ":kept", env.input.value, c.value);
+			assertEq(c.value + ":notFocused", env.input.focused, false);
 		}
 	}
+
+	// 联动流 1：点 custom 包裹已有合法外部目标 + 切协议族 + 切 Type 缓存恢复 lastPort/lastTail + +rtt 联动。
+	var flow = newEnv("relay.example.com:8443");
+	flow.setType("tcp");
+	flow.click("custom");
+	assertEq("wrap:mode", flow.bar().getAttribute("data-active-mode"), "custom");
+	assertEq("wrap:val", flow.input.value, "local://relay.example.com:8443");
+	assertEq("wrap:subbar", flow.customBar().getAttribute("data-visible"), "1");
+	assertEq("wrap:rttEnabled", flow.rttButton().disabled, false);
+
+	flow.clickFamily("v4");
+	assertEq("fam:v4", flow.input.value, "local4://relay.example.com:8443");
+	flow.clickRTT();
+	assertEq("rtt:on", flow.input.value, "local4+rtt://relay.example.com:8443");
+
+	flow.setType("http");
+	assertEq("type:http", flow.input.value, "local4://relay.example.com:8443/");
+	assertEq("type:http:rttDisabled", flow.rttButton().disabled, true);
+	flow.typeInput("local4://relay.example.com:8443/healthz?k=1");
+
+	flow.setType("icmp");
+	assertEq("type:icmp", flow.input.value, "local4://relay.example.com");
+	assertEq("type:icmp:rttDisabled", flow.rttButton().disabled, true);
+
+	flow.setType("tcp");
+	assertEq("type:tcp:restorePort", flow.input.value, "local4://relay.example.com:8443");
+	flow.setType("http");
+	assertEq("type:http:restoreTail", flow.input.value, "local4://relay.example.com:8443/healthz?k=1");
+
+	// 联动流 2：退格到裸 local*:// 前缀时保持 custom 子栏展开，点 agent 可清空裸前缀。
+	flow.typeInput("local4://");
+	assertEq("bareBackspace:mode", flow.bar().getAttribute("data-active-mode"), "custom");
+	assertEq("bareBackspace:subbar", flow.customBar().getAttribute("data-visible"), "1");
+	flow.input.focused = false;
+	flow.click("agent");
+	assertEq("bareBackspace:clearOnAgent", flow.input.value, "");
+	assertEq("bareBackspace:focused", flow.input.focused, true);
+
+	// 联动流 3：空输入框点 custom 填入 local:// 并聚焦。
+	var blank = newEnv("");
+	blank.setType("icmp");
+	blank.click("custom");
+	assertEq("blank:val", blank.input.value, "local://");
+	assertEq("blank:focused", blank.input.focused, true);
+	assertEq("blank:subbar", blank.customBar().getAttribute("data-visible"), "1");
+
 	return true;
 }
 `

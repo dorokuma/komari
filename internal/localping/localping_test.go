@@ -110,6 +110,7 @@ func TestParseTargetSelectorTable(t *testing.T) {
 		{name: "http selector alt userinfo external host", pingType: "http", target: "http://@ipv4@127.0.0.1", wantErr: true},
 		{name: "http bad port rejected", pingType: "http", target: "http://local4:99999", wantErr: true},
 		{name: "http unclosed bracket rejected", pingType: "http", target: "http://[@ipv6", wantErr: true},
+		{name: "http space in path rejected", pingType: "http", target: "http://local4/health check", wantErr: true},
 
 		// 选择器主机位被 scheme:// 或 path?query 包裹同样必须报错，且
 		// path/query 内嵌的 :// 不得被误判成顶层 scheme。
@@ -134,6 +135,16 @@ func TestParseTargetSelectorTable(t *testing.T) {
 		{name: "http external", pingType: "http", target: "http://example.com/a", want: want{}},
 		{name: "https external", pingType: "http", target: "https://example.com", want: want{}},
 		{name: "http selector lookalike host", pingType: "http", target: "http://local4.example.com", want: want{}},
+
+		// 漏写 "://" 的 +rtt 选择器必须显式报错，绝不能透传给远端 agent。
+		{name: "icmp bare rtt selector", pingType: "icmp", target: "local4+rtt", wantErr: true},
+		{name: "icmp rtt selector port", pingType: "icmp", target: "local4+rtt:443", wantErr: true},
+		{name: "tcp bare rtt selector", pingType: "tcp", target: "local+rtt", wantErr: true},
+		{name: "tcp rtt selector port", pingType: "tcp", target: "local4+rtt:443", wantErr: true},
+		{name: "tcp bracketed rtt selector", pingType: "tcp", target: "[local6+rtt]:443", wantErr: true},
+		{name: "tcp unclosed bracket rtt selector", pingType: "tcp", target: "[local6+rtt:443", wantErr: true},
+		{name: "tcp userinfo rtt selector", pingType: "tcp", target: "foo@local4+rtt:443", wantErr: true},
+		{name: "http scheme wrapping rtt selector", pingType: "http", target: "http://local4+rtt/", wantErr: true},
 
 		// 非法 type 一律报错。
 		{name: "bad type", pingType: "udp", target: "local4", wantErr: true},
@@ -669,5 +680,433 @@ func TestProbeHTTPLoopbackAndRedirect(t *testing.T) {
 	}
 	if got := teapotHits.Load(); got != 1 {
 		t.Fatalf("/teapot hit %d time(s) after direct probe, want 1", got)
+	}
+}
+
+func TestParseCustomLocalTargets(t *testing.T) {
+	tests := []struct {
+		pingType string
+		target   string
+		wantErr  bool
+		wantHost string
+		wantPort string
+		wantPath string
+		wantV6   bool
+		wantAuto bool
+	}{
+		{pingType: "tcp", target: "local4://relay.example.com:8443", wantHost: "relay.example.com", wantPort: "8443", wantV6: false, wantAuto: false},
+		{pingType: "tcp", target: "local://relay.example.com:8443", wantHost: "relay.example.com", wantPort: "8443", wantV6: false, wantAuto: true},
+		{pingType: "tcp", target: "local6://[2606:4700:4700::1111]:443", wantHost: "2606:4700:4700::1111", wantPort: "443", wantV6: true, wantAuto: false},
+		{pingType: "tcp", target: "local://1.1.1.1", wantHost: "1.1.1.1", wantPort: "80", wantV6: false, wantAuto: false},
+		{pingType: "icmp", target: "local4://relay.example.com", wantHost: "relay.example.com", wantV6: false, wantAuto: false},
+		{pingType: "icmp", target: "local6://[2606:4700:4700::1111]", wantHost: "2606:4700:4700::1111", wantV6: true, wantAuto: false},
+		{pingType: "http", target: "local4://relay.example.com:8080/healthz?x=1", wantHost: "relay.example.com", wantPort: "8080", wantPath: "/healthz?x=1", wantV6: false, wantAuto: false},
+		{pingType: "tcp", target: "local4://constructor:80", wantHost: "constructor", wantPort: "80", wantV6: false, wantAuto: false},
+		// IPv6 字面量必须始终带方括号（杜绝端口被吞并为第 8 段十六进制地址）。
+		{pingType: "icmp", target: "local6://2606:4700:4700::1111", wantErr: true},
+		{pingType: "tcp", target: "local6://2606:4700:4700::1111:443", wantErr: true},
+		{pingType: "http", target: "local6://2606:4700:4700::1111:80/healthz", wantErr: true},
+		// 静态私网/保留 IP 创建期即拦截。
+		{pingType: "tcp", target: "local4://127.0.0.1:80", wantErr: true},
+		{pingType: "tcp", target: "local4://100.64.0.1:80", wantErr: true},
+		{pingType: "tcp", target: "local4://192.0.2.1:80", wantErr: true},
+		{pingType: "tcp", target: "local6://[fe80::1]:80", wantErr: true},
+		{pingType: "tcp", target: "local6://[2001:db8::1]:80", wantErr: true},
+		{pingType: "icmp", target: "local://10.0.0.1", wantErr: true},
+		// 保留词与非法 RFC 1123 域名拦截。
+		{pingType: "tcp", target: "local4://localhost:80", wantErr: true},
+		{pingType: "tcp", target: "local://local4:80", wantErr: true},
+		{pingType: "tcp", target: "local://LOCAL6:80", wantErr: true},
+		{pingType: "tcp", target: "local://127.1:80", wantErr: true},
+		{pingType: "tcp", target: "local://12345:80", wantErr: true},
+		{pingType: "tcp", target: "local://-bad.example.com:80", wantErr: true},
+		{pingType: "tcp", target: "local://bad_host.example.com:80", wantErr: true},
+		{pingType: "tcp", target: "local://example.com.:80", wantErr: true},
+		// 协议类型与基本语法约束。
+		{pingType: "icmp", target: "local4://relay.example.com:80", wantErr: true},
+		{pingType: "icmp", target: "local4://relay.example.com/path", wantErr: true},
+		{pingType: "tcp", target: "local4://relay.example.com/path", wantErr: true},
+		{pingType: "tcp", target: "local4://", wantErr: true},
+		{pingType: "tcp", target: "local4://user@relay.example.com:80", wantErr: true},
+		{pingType: "tcp", target: "local4://[2606:4700:4700::1111]:80", wantErr: true},
+		{pingType: "tcp", target: "local6://1.1.1.1:80", wantErr: true},
+		{pingType: "tcp", target: "local4://relay.example.com:99999", wantErr: true},
+		{pingType: "http", target: "local4://relay.example.com/ok?q=a b", wantErr: true},
+		{pingType: "http", target: "local4://relay.example.com/%zz", wantErr: true},
+	}
+	for _, tt := range tests {
+		spec, isLocal, err := ParseTarget(tt.pingType, tt.target)
+		if tt.wantErr {
+			if err == nil {
+				t.Fatalf("ParseTarget(%q, %q) expected error, got spec=%+v isLocal=%v", tt.pingType, tt.target, spec, isLocal)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseTarget(%q, %q) unexpected error: %v", tt.pingType, tt.target, err)
+		}
+		if !isLocal {
+			t.Fatalf("ParseTarget(%q, %q) isLocal = false, want true", tt.pingType, tt.target)
+		}
+		if spec.CustomHost != tt.wantHost || spec.Port != tt.wantPort || spec.Path != tt.wantPath || spec.V6 != tt.wantV6 || spec.AutoFamily != tt.wantAuto {
+			t.Fatalf("ParseTarget(%q, %q) spec = %+v, want host=%q port=%q path=%q v6=%v auto=%v",
+				tt.pingType, tt.target, spec, tt.wantHost, tt.wantPort, tt.wantPath, tt.wantV6, tt.wantAuto)
+		}
+	}
+}
+
+func TestRunnerCustomHostResolutionAndSSRF(t *testing.T) {
+	var gotNet string
+	var gotHost string
+	var probedAddr netip.Addr
+	var probedSpec Spec
+	var recorded []models.PingRecord
+	var mu sync.Mutex
+
+	r := &Runner{
+		ResolveHost: func(_ context.Context, network, host string) ([]netip.Addr, error) {
+			gotNet = network
+			gotHost = host
+			return []netip.Addr{
+				netip.MustParseAddr("127.0.0.1"), // 私网地址必须被 ValidatePublicProbeIP 过滤
+				netip.MustParseAddr("1.1.1.1"),   // 公网地址应当被选中
+			}, nil
+		},
+		Probe: func(_ context.Context, _ string, spec Spec, addr netip.Addr) int {
+			probedAddr = addr
+			probedSpec = spec
+			return 12
+		},
+		WriteRecord: func(_ context.Context, rec models.PingRecord) error {
+			mu.Lock()
+			defer mu.Unlock()
+			recorded = append(recorded, rec)
+			return nil
+		},
+	}
+	t.Cleanup(r.Wait)
+
+	spec, isLocal, err := ParseTarget("tcp", "local4://relay.example.com:8443")
+	if err != nil || !isLocal {
+		t.Fatalf("ParseTarget failed: isLocal=%v err=%v", isLocal, err)
+	}
+	// 即便节点自报 rawIP 为空（如仅 IPv4 隧道目标或无 v6 节点），CustomHost 也能正常解析并探测。
+	r.Run(context.Background(), 99, "client-1", "tcp", spec, "")
+	r.Wait()
+
+	if gotNet != "ip4" || gotHost != "relay.example.com" {
+		t.Fatalf("ResolveHost called with (%q, %q), want (ip4, relay.example.com)", gotNet, gotHost)
+	}
+	if probedAddr != netip.MustParseAddr("1.1.1.1") || probedSpec.Port != "8443" || probedSpec.V6 {
+		t.Fatalf("probed (%v, %+v), want (1.1.1.1, port=8443, v6=false)", probedAddr, probedSpec)
+	}
+	if len(recorded) != 1 || recorded[0].Value != 12 {
+		t.Fatalf("recorded = %+v, want single record Value=12", recorded)
+	}
+}
+
+func TestParseCustomRelayRTTTargets(t *testing.T) {
+	spec, isLocal, err := ParseTarget("tcp", "local4+rtt://relay.example.com:9443")
+	if err != nil || !isLocal {
+		t.Fatalf("ParseTarget(tcp, local4+rtt) = (%+v, %v, %v)", spec, isLocal, err)
+	}
+	if !spec.RelayRTT || spec.CustomHost != "relay.example.com" || spec.Port != "9443" || spec.V6 {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+	spec6, isLocal, err := ParseTarget("tcp", "local6+rtt://[2606:4700:4700::1111]:443")
+	if err != nil || !isLocal || !spec6.RelayRTT || !spec6.V6 {
+		t.Fatalf("ParseTarget(tcp, local6+rtt) = (%+v, %v, %v)", spec6, isLocal, err)
+	}
+	if _, _, err := ParseTarget("tcp", "local4+rtt://relay.example.com:9443/path"); err == nil {
+		t.Fatal("expected error for tcp local4+rtt:// with path")
+	}
+	if _, _, err := ParseTarget("icmp", "local4+rtt://relay.example.com"); err == nil {
+		t.Fatal("expected error for icmp local4+rtt://")
+	}
+	if _, _, err := ParseTarget("http", "local4+rtt://relay.example.com/"); err == nil {
+		t.Fatal("expected error for http local4+rtt://")
+	}
+}
+
+type failWriteConn struct {
+	net.Conn
+	writeErr error
+}
+
+func (c failWriteConn) SetDeadline(time.Time) error { return nil }
+func (c failWriteConn) Close() error                { return nil }
+func (c failWriteConn) Write([]byte) (int, error)   { return 0, c.writeErr }
+
+func TestProbeTCPRelayRTT(t *testing.T) {
+	addr := netip.MustParseAddr("127.0.0.1")
+	serveOne := func(t *testing.T, handle func(net.Conn)) string {
+		t.Helper()
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Skipf("tcp4 loopback listen unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go handle(c)
+			}
+		}()
+		return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	}
+
+	// 1) 正常后端回包：测量完整端到端 RTT。
+	okPort := serveOne(t, func(conn net.Conn) {
+		defer conn.Close()
+		var b [64]byte
+		_, _ = conn.Read(b[:])
+		time.Sleep(45 * time.Millisecond)
+		_, _ = conn.Write([]byte("OK"))
+	})
+	if gotPlain := probe(context.Background(), "tcp", Spec{Port: okPort}, addr); gotPlain < 0 || gotPlain >= 20 {
+		t.Fatalf("plain loopback probe = %d, want [0, 20)", gotPlain)
+	}
+	if gotRelay := probe(context.Background(), "tcp", Spec{Port: okPort, RelayRTT: true}, addr); gotRelay < 40 {
+		t.Fatalf("relay RTT probe = %d, want >= 40ms", gotRelay)
+	}
+
+	// 2) 静默 FIN 后端（n == 0, io.EOF）：视为正常响应。
+	eofPort := serveOne(t, func(conn net.Conn) {
+		var b [64]byte
+		_, _ = conn.Read(b[:])
+		_ = conn.Close()
+	})
+	if got := probe(context.Background(), "tcp", Spec{Port: eofPort, RelayRTT: true}, addr); got < 0 {
+		t.Fatalf("relay RTT graceful EOF probe = %d, want >= 0", got)
+	}
+
+	// 3) 已回至少 1 字节后伴随 RST：n > 0 视为正常响应。
+	byteRSTPort := serveOne(t, func(conn net.Conn) {
+		var b [64]byte
+		_, _ = conn.Read(b[:])
+		_, _ = conn.Write([]byte("X"))
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = conn.Close()
+	})
+	if got := probe(context.Background(), "tcp", Spec{Port: byteRSTPort, RelayRTT: true}, addr); got < 0 {
+		t.Fatalf("relay RTT 1-byte+RST probe = %d, want >= 0", got)
+	}
+
+	// 4) 中转入口连不上死后端并发回 RST（n == 0, ECONNRESET）：必须返回 -1 防假活。
+	rstPort := serveOne(t, func(conn net.Conn) {
+		var b [64]byte
+		_, _ = conn.Read(b[:])
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = conn.Close()
+	})
+	if got := probe(context.Background(), "tcp", Spec{Port: rstPort, RelayRTT: true}, addr); got != -1 {
+		t.Fatalf("relay RTT zero-byte RST probe = %d, want -1", got)
+	}
+
+	// 5) Write 阶段失败（EPIPE / ECONNRESET）：载荷未发出必须立即返回 -1。
+	for _, werr := range []error{syscall.EPIPE, syscall.ECONNRESET} {
+		if got := probeTCPRelayRTT(context.Background(), failWriteConn{writeErr: werr}, time.Now()); got != -1 {
+			t.Fatalf("probeTCPRelayRTT write error %v = %d, want -1", werr, got)
+		}
+	}
+}
+
+func TestProbeHTTPCustomHostHeader(t *testing.T) {
+	if got := customHTTPHostHeader(Spec{CustomHost: "relay.example.com", Port: "80"}); got != "relay.example.com" {
+		t.Fatalf("customHTTPHostHeader(port 80) = %q, want relay.example.com", got)
+	}
+	if got := customHTTPHostHeader(Spec{CustomHost: "1.1.1.1", Port: "8443"}); got != "" {
+		t.Fatalf("customHTTPHostHeader(IP literal) = %q, want empty", got)
+	}
+
+	var gotHosts []string
+	var mu sync.Mutex
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotHosts = append(gotHosts, r.Host)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Listener.Close()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("tcp4 loopback listen unavailable: %v", err)
+	}
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	addr := netip.MustParseAddr("127.0.0.1")
+
+	if got := probe(context.Background(), "http", Spec{CustomHost: "relay.example.com", Port: port, Path: "/"}, addr); got < 0 {
+		t.Fatalf("domain probeHTTP = %d, want >= 0", got)
+	}
+	if got := probe(context.Background(), "http", Spec{CustomHost: "1.1.1.1", Port: port, Path: "/"}, addr); got < 0 {
+		t.Fatalf("IP customHost probeHTTP = %d, want >= 0", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	wantDomainHost := net.JoinHostPort("relay.example.com", port)
+	wantIPHost := net.JoinHostPort("127.0.0.1", port)
+	if len(gotHosts) != 2 || gotHosts[0] != wantDomainHost || gotHosts[1] != wantIPHost {
+		t.Fatalf("Host headers = %v, want [%q, %q]", gotHosts, wantDomainHost, wantIPHost)
+	}
+}
+
+func TestRunnerSharedAttemptTimeout(t *testing.T) {
+	// 1) 默认 Runner：ResolveHost 与 Probe 共享同一 ~3s deadline。
+	var dlResolve, dlProbe time.Time
+	rDefault := &Runner{
+		ResolveHost: func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			dlResolve, _ = ctx.Deadline()
+			time.Sleep(15 * time.Millisecond)
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		},
+		Probe: func(ctx context.Context, _ string, _ Spec, _ netip.Addr) int {
+			dlProbe, _ = ctx.Deadline()
+			return 5
+		},
+		WriteRecord: func(context.Context, models.PingRecord) error { return nil },
+	}
+	t.Cleanup(rDefault.Wait)
+	spec := Spec{CustomHost: "relay.example.com", Port: "8443"}
+	rDefault.Run(context.Background(), 11, "c1", "tcp", spec, "")
+	rDefault.Wait()
+	if dlResolve.IsZero() || !dlProbe.Equal(dlResolve) {
+		t.Fatalf("deadlines not shared: resolve=%v probe=%v", dlResolve, dlProbe)
+	}
+
+	// 2) 慢解析 + 慢拨号共享总预算（不叠加翻倍），超时后写 -1。
+	sink := make(chan models.PingRecord, 4)
+	var probeCalled atomic.Int32
+	rShort := &Runner{
+		attemptTimeout: 60 * time.Millisecond,
+		ResolveHost: func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			select {
+			case <-time.After(35 * time.Millisecond):
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		Probe: func(ctx context.Context, _ string, _ Spec, _ netip.Addr) int {
+			probeCalled.Add(1)
+			<-ctx.Done()
+			return -1
+		},
+		WriteRecord: func(_ context.Context, rec models.PingRecord) error {
+			sink <- rec
+			return nil
+		},
+	}
+	t.Cleanup(rShort.Wait)
+	start := time.Now()
+	rShort.Run(context.Background(), 12, "c1", "tcp", spec, "")
+	rShort.Wait()
+	if elapsed := time.Since(start); elapsed >= 110*time.Millisecond {
+		t.Fatalf("shared timeout elapsed %v, want < 110ms (single 60ms budget, not 120ms)", elapsed)
+	}
+	got := drain(t, sink)
+	if probeCalled.Load() != 1 || len(got) != 1 || got[0].Value != -1 {
+		t.Fatalf("probeCalled=%d records=%+v, want probeCalled=1 and single Value=-1", probeCalled.Load(), got)
+	}
+}
+
+func TestRunnerCustomHostSingleflightAndCancel(t *testing.T) {
+	sink := make(chan models.PingRecord, 16)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var resolves, probes atomic.Int32
+
+	r := &Runner{
+		MaxConcurrent: 1, // 仅 1 个并发槽，验证多节点共享同一探测而不被信号量丢弃
+		ResolveHost: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			resolves.Add(1)
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		},
+		Probe: func(ctx context.Context, _ string, _ Spec, _ netip.Addr) int {
+			if probes.Add(1) == 1 {
+				enteredOnce.Do(func() { close(entered) })
+				select {
+				case <-release:
+					return 23
+				case <-ctx.Done():
+					return -1
+				}
+			}
+			<-ctx.Done()
+			return -1
+		},
+		WriteRecord: func(_ context.Context, rec models.PingRecord) error {
+			sink <- rec
+			return nil
+		},
+	}
+	t.Cleanup(r.Wait)
+
+	spec := Spec{CustomHost: "relay.example.com", Port: "8443"}
+	ctxCancelSingle, cancelSingle := context.WithCancel(context.Background())
+	defer cancelSingle()
+
+	// c0 使用独立可取消 ctx，c1..c5 使用 Background：合并为 1 次网络探测。
+	r.Run(ctxCancelSingle, 50, "c0", "tcp", spec, "")
+	for i := 1; i <= 5; i++ {
+		r.Run(context.Background(), 50, "c"+strconv.Itoa(i), "tcp", spec, "")
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shared custom probe did not enter Probe within 5s")
+	}
+	// 单独取消 c0 的父 ctx：不得中断 c1..c5 共享的探测。
+	cancelSingle()
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	r.Wait()
+
+	if resolves.Load() != 1 || probes.Load() != 1 {
+		t.Fatalf("resolves=%d probes=%d, want 1 and 1", resolves.Load(), probes.Load())
+	}
+	got := drain(t, sink)
+	if len(got) != 5 {
+		t.Fatalf("records count = %d (%+v), want 5 (c1..c5=23, c0 dropped)", len(got), got)
+	}
+	for _, rec := range got {
+		if rec.Client == "c0" || rec.Value != 23 {
+			t.Fatalf("unexpected record: %+v", rec)
+		}
+	}
+
+	// 第二轮：CancelTasks 必须立即中断共享探测且零落盘。
+	entered2 := make(chan struct{})
+	var entered2Once sync.Once
+	r.Probe = func(ctx context.Context, _ string, _ Spec, _ netip.Addr) int {
+		probes.Add(1)
+		entered2Once.Do(func() { close(entered2) })
+		<-ctx.Done()
+		return -1
+	}
+	for i := 1; i <= 4; i++ {
+		r.Run(context.Background(), 50, "c"+strconv.Itoa(i), "tcp", spec, "")
+	}
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second wave did not enter Probe within 5s")
+	}
+	finish := r.CancelTasks([]uint{50})
+	r.Wait()
+	finish(true)
+	if leftover := drain(t, sink); len(leftover) != 0 {
+		t.Fatalf("records after CancelTasks = %+v, want none", leftover)
 	}
 }

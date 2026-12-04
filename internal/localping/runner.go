@@ -3,6 +3,7 @@ package localping
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -25,18 +26,21 @@ type Runner struct {
 	// 不影响已建好的并发槽。
 	MaxConcurrent int
 
-	// ValidateIP 校验自报 IP，nil 时用 ValidatePublicProbeIP（测试可注入
+	// ValidateIP 校验自报 IP 或解析后 IP，nil 时用 ValidatePublicProbeIP（测试可注入
 	// 允许 loopback 的校验器）。
 	ValidateIP func(raw string, wantV6 bool) (netip.Addr, error)
+	// ResolveHost 解析自定义本地探测目标的主机名，nil 时使用 net.DefaultResolver.LookupNetIP。
+	ResolveHost func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	// Probe 执行单次探测，nil 时用包内默认实现。
 	Probe func(ctx context.Context, pingType string, spec Spec, addr netip.Addr) int
 	// WriteRecord 落盘探测结果，nil 时用 metricstore.WritePingRecord。
 	WriteRecord func(ctx context.Context, rec models.PingRecord) error
 
-	once      sync.Once
-	semaphore chan struct{}
-	inflight  sync.Map // (taskID, clientUUID) -> struct{}
-	wg        sync.WaitGroup
+	once           sync.Once
+	semaphore      chan struct{}
+	inflight       sync.Map // (taskID, clientUUID) -> struct{}
+	wg             sync.WaitGroup
+	attemptTimeout time.Duration // <=0 时默认使用 probeTimeout（单测可注入短超时）
 
 	// taskMu 串行化在途探测注册、CancelTasks 取消、写前检查与
 	// WriteRecord 临界区；删除任务时 CancelTasks 持锁到在途写入结束。
@@ -53,6 +57,28 @@ type Runner struct {
 	// inflightCancel 按在途键注册本次调用的探测 cancel，供 CancelTasks
 	// 精确取消；不缓存跨调用的任务级 context，杜绝父 ctx 别名污染。
 	inflightCancel map[uint]map[string]context.CancelFunc
+	// customFlights 按 taskID -> (epoch, pingType, spec) 合并同一自定义目标的并发探测，
+	// 避免 N 个在线节点同时触发 N 次网络探测耗尽全局 32 并发槽。
+	customFlights map[uint]map[customFlightKey]*customFlight
+	nextFlightSeq uint64
+}
+
+type customFlightKey struct {
+	epoch    uint64
+	pingType string
+	spec     Spec
+}
+
+type customFlight struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	cancelKey string
+	done      chan struct{}
+	active    int
+	finished  bool
+	val       int
+	err       error
+	panicked  bool
 }
 
 // Default 是调度器共用的全局执行器。
@@ -63,6 +89,10 @@ var Default = &Runner{}
 // rawIP 非法时绝不发网络包，ctx 未取消时写入 Value=-1 便于管理员发现节点
 // 自报 IP 无效。
 func (r *Runner) Run(ctx context.Context, taskID uint, clientUUID, pingType string, spec Spec, rawIP string) {
+	if spec.CustomHost != "" {
+		r.runCustomTarget(ctx, taskID, clientUUID, pingType, spec)
+		return
+	}
 	r.ensure()
 
 	key := fmt.Sprintf("%d:%s", taskID, clientUUID)
@@ -93,19 +123,20 @@ func (r *Runner) Run(ctx context.Context, taskID uint, clientUUID, pingType stri
 		defer cancel() // goroutine 退出时必然释放父 context 的子节点。
 		defer r.unbindProbe(taskID, key)
 
+		attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, r.timeout())
 		val := -1
-		addr, err := r.validateIP(rawIP, spec.V6)
-		switch {
-		case err != nil:
-			logger.Warnf("localping", "skip local probe (task=%d client=%s): invalid reported IP %q: %v",
-				taskID, clientUUID, rawIP, err)
-		case probeCtx.Err() != nil:
-			// 父 ctx 已取消或任务已被删除：不发包也不写点。
-		default:
-			val = r.probe(probeCtx, pingType, spec, addr)
+		addr, effectiveSpec, err := r.resolveTarget(attemptCtx, spec, rawIP)
+		if err == nil && probeCtx.Err() == nil {
+			val = r.probe(attemptCtx, pingType, effectiveSpec, addr)
 		}
-		if probeCtx.Err() != nil {
-			return // 调度已失效或任务已删除，丢弃结果，绝不写孤儿点。
+		cancelAttempt()
+
+		switch {
+		case probeCtx.Err() != nil:
+			return // 调度已失效或任务已删除，静默丢弃结果，绝不写孤儿点。
+		case err != nil:
+			logger.Warnf("localping", "skip local probe (task=%d client=%s): %v",
+				taskID, clientUUID, err)
 		}
 		r.write(probeCtx, taskID, epoch, models.PingRecord{
 			Client: clientUUID,
@@ -114,6 +145,167 @@ func (r *Runner) Run(ctx context.Context, taskID uint, clientUUID, pingType stri
 			Time:   time.Now().UTC(),
 		})
 	}()
+}
+
+func (r *Runner) runCustomTarget(ctx context.Context, taskID uint, clientUUID, pingType string, spec Spec) {
+	r.ensure()
+
+	key := fmt.Sprintf("%d:%s", taskID, clientUUID)
+	if _, loaded := r.inflight.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	probeCtx, cancel, epoch, fKey, flight, startFlight, ok := r.acquireCustomFlight(ctx, taskID, key, pingType, spec)
+	if !ok {
+		r.inflight.Delete(key)
+		return
+	}
+	if startFlight {
+		go r.executeCustomFlight(taskID, fKey, flight)
+	}
+	go func() {
+		defer r.wg.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.Errorf("localping", "local probe panic (task=%d client=%s): %v", taskID, clientUUID, rec)
+			}
+		}()
+		defer r.inflight.Delete(key)
+		defer cancel()
+		defer r.unbindProbe(taskID, key)
+		defer r.releaseCustomFlightSubscriber(taskID, fKey, flight)
+
+		select {
+		case <-flight.done:
+		case <-probeCtx.Done():
+			return
+		}
+		if flight.panicked {
+			return
+		}
+		switch {
+		case probeCtx.Err() != nil:
+			return
+		case flight.err != nil:
+			logger.Warnf("localping", "skip local probe (task=%d client=%s): %v",
+				taskID, clientUUID, flight.err)
+		}
+		r.write(probeCtx, taskID, epoch, models.PingRecord{
+			Client: clientUUID,
+			TaskId: taskID,
+			Value:  flight.val,
+			Time:   time.Now().UTC(),
+		})
+	}()
+}
+
+func (r *Runner) acquireCustomFlight(
+	parent context.Context, taskID uint, key, pingType string, spec Spec,
+) (context.Context, context.CancelFunc, uint64, customFlightKey, *customFlight, bool, bool) {
+	r.taskMu.Lock()
+	defer r.taskMu.Unlock()
+
+	probeCtx, cancel, epoch, ok := r.bindProbeLocked(parent, taskID, key)
+	if !ok {
+		return nil, nil, 0, customFlightKey{}, nil, false, false
+	}
+	fKey := customFlightKey{epoch: epoch, pingType: pingType, spec: spec}
+	if bySpec, exists := r.customFlights[taskID]; exists {
+		if flight := bySpec[fKey]; flight != nil {
+			flight.active++
+			r.wg.Add(1)
+			return probeCtx, cancel, epoch, fKey, flight, false, true
+		}
+	}
+	select {
+	case r.semaphore <- struct{}{}:
+	default:
+		r.unbindProbeLocked(taskID, key)
+		cancel()
+		return nil, nil, 0, customFlightKey{}, nil, false, false
+	}
+	r.nextFlightSeq++
+	flightCtx, flightCancel := context.WithCancel(context.Background())
+	flightCancelKey := fmt.Sprintf("%d:__custom_flight__:%d", taskID, r.nextFlightSeq)
+	r.inflightCancel[taskID][flightCancelKey] = flightCancel
+	flight := &customFlight{
+		ctx:       flightCtx,
+		cancel:    flightCancel,
+		cancelKey: flightCancelKey,
+		done:      make(chan struct{}),
+		active:    1,
+	}
+	if r.customFlights[taskID] == nil {
+		r.customFlights[taskID] = make(map[customFlightKey]*customFlight)
+	}
+	r.customFlights[taskID][fKey] = flight
+	r.wg.Add(2)
+	return probeCtx, cancel, epoch, fKey, flight, true, true
+}
+
+func (r *Runner) executeCustomFlight(taskID uint, fKey customFlightKey, flight *customFlight) {
+	defer r.wg.Done()
+	var semOnce sync.Once
+	releaseSem := func() {
+		semOnce.Do(func() { <-r.semaphore })
+	}
+	panicked := true
+	val := -1
+	var probeErr error
+	defer func() {
+		if panicked {
+			if rec := recover(); rec != nil {
+				logger.Errorf("localping", "local custom probe panic (task=%d target=%s): %v",
+					taskID, fKey.spec.CustomHost, rec)
+			}
+		}
+		releaseSem()
+		flight.cancel()
+		r.taskMu.Lock()
+		flight.val = val
+		flight.err = probeErr
+		flight.panicked = panicked
+		flight.finished = true
+		if bySpec, ok := r.customFlights[taskID]; ok && bySpec[fKey] == flight {
+			delete(bySpec, fKey)
+			if len(bySpec) == 0 {
+				delete(r.customFlights, taskID)
+			}
+		}
+		r.unbindProbeLocked(taskID, flight.cancelKey)
+		close(flight.done)
+		r.taskMu.Unlock()
+	}()
+
+	attemptCtx, cancelAttempt := context.WithTimeout(flight.ctx, r.timeout())
+	if flight.ctx.Err() == nil {
+		addr, effectiveSpec, err := r.resolveTarget(attemptCtx, fKey.spec, "")
+		if err != nil {
+			probeErr = err
+		} else if flight.ctx.Err() == nil {
+			val = r.probe(attemptCtx, fKey.pingType, effectiveSpec, addr)
+		}
+	}
+	cancelAttempt()
+	panicked = false
+}
+
+func (r *Runner) releaseCustomFlightSubscriber(taskID uint, fKey customFlightKey, flight *customFlight) {
+	r.taskMu.Lock()
+	flight.active--
+	shouldCancel := false
+	if flight.active <= 0 && !flight.finished {
+		shouldCancel = true
+		if bySpec, ok := r.customFlights[taskID]; ok && bySpec[fKey] == flight {
+			delete(bySpec, fKey)
+			if len(bySpec) == 0 {
+				delete(r.customFlights, taskID)
+			}
+		}
+	}
+	r.taskMu.Unlock()
+	if shouldCancel {
+		flight.cancel()
+	}
 }
 
 // bindProbe 为探测 goroutine 派生仅属于本次调用的可取消 context 并注册到
@@ -125,6 +317,10 @@ func (r *Runner) bindProbe(parent context.Context, taskID uint, key string) (con
 	r.ensure()
 	r.taskMu.Lock()
 	defer r.taskMu.Unlock()
+	return r.bindProbeLocked(parent, taskID, key)
+}
+
+func (r *Runner) bindProbeLocked(parent context.Context, taskID uint, key string) (context.Context, context.CancelFunc, uint64, bool) {
 	if parent.Err() != nil {
 		return nil, nil, 0, false
 	}
@@ -150,6 +346,10 @@ func (r *Runner) bindProbe(parent context.Context, taskID uint, key string) (con
 func (r *Runner) unbindProbe(taskID uint, key string) {
 	r.taskMu.Lock()
 	defer r.taskMu.Unlock()
+	r.unbindProbeLocked(taskID, key)
+}
+
+func (r *Runner) unbindProbeLocked(taskID uint, key string) {
 	if inner, ok := r.inflightCancel[taskID]; ok {
 		delete(inner, key)
 		if len(inner) == 0 {
@@ -190,6 +390,7 @@ func (r *Runner) CancelTasks(ids []uint) (finish func(committed bool)) {
 			cancel()
 		}
 		delete(r.inflightCancel, id)
+		delete(r.customFlights, id)
 	}
 	r.taskMu.Unlock()
 
@@ -243,7 +444,95 @@ func (r *Runner) ensure() {
 		r.taskDeleted = make(map[uint]struct{})
 		r.taskDeleting = make(map[uint]int)
 		r.inflightCancel = make(map[uint]map[string]context.CancelFunc)
+		r.customFlights = make(map[uint]map[customFlightKey]*customFlight)
 	})
+}
+
+func (r *Runner) timeout() time.Duration {
+	if r.attemptTimeout > 0 {
+		return r.attemptTimeout
+	}
+	return probeTimeout
+}
+
+func (r *Runner) resolveTarget(ctx context.Context, spec Spec, rawIP string) (netip.Addr, Spec, error) {
+	if spec.CustomHost == "" {
+		addr, err := r.validateIP(rawIP, spec.V6)
+		if err != nil {
+			return netip.Addr{}, spec, fmt.Errorf("invalid reported IP %q: %w", rawIP, err)
+		}
+		return addr, spec, nil
+	}
+	if parsed, parseErr := netip.ParseAddr(spec.CustomHost); parseErr == nil {
+		wantV6 := spec.V6
+		if spec.AutoFamily {
+			wantV6 = parsed.Is6()
+		}
+		addr, err := r.validateIP(spec.CustomHost, wantV6)
+		if err != nil {
+			return netip.Addr{}, spec, fmt.Errorf("invalid custom target IP %q: %w", spec.CustomHost, err)
+		}
+		eff := spec
+		eff.V6 = addr.Is6()
+		return addr, eff, nil
+	}
+
+	network := "ip"
+	if !spec.AutoFamily {
+		if spec.V6 {
+			network = "ip6"
+		} else {
+			network = "ip4"
+		}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, r.timeout())
+	defer cancel()
+	addrs, err := r.lookupHost(resolveCtx, network, spec.CustomHost)
+	if err != nil {
+		return netip.Addr{}, spec, fmt.Errorf("resolve custom target %q (%s): %w", spec.CustomHost, network, err)
+	}
+	var ordered []netip.Addr
+	if spec.AutoFamily {
+		for _, a := range addrs {
+			if a.Is4() {
+				ordered = append(ordered, a)
+			}
+		}
+		for _, a := range addrs {
+			if a.Is6() {
+				ordered = append(ordered, a)
+			}
+		}
+	} else {
+		ordered = addrs
+	}
+	var lastErr error
+	for _, cand := range ordered {
+		wantV6 := spec.V6
+		if spec.AutoFamily {
+			wantV6 = cand.Is6()
+		}
+		addr, valErr := r.validateIP(cand.String(), wantV6)
+		if valErr == nil {
+			eff := spec
+			eff.V6 = addr.Is6()
+			return addr, eff, nil
+		}
+		lastErr = valErr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no IP addresses returned")
+	}
+	return netip.Addr{}, spec, fmt.Errorf("no valid public IP for custom target %q (%s): %w", spec.CustomHost, network, lastErr)
+}
+
+func (r *Runner) lookupHost(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	r.ensure()
+	fn := r.ResolveHost
+	if fn == nil {
+		fn = net.DefaultResolver.LookupNetIP
+	}
+	return fn(ctx, network, host)
 }
 
 func (r *Runner) validateIP(raw string, v6 bool) (netip.Addr, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -150,8 +151,11 @@ func probeTCP(ctx context.Context, spec Spec, addr netip.Addr) int {
 		if err != nil {
 			return -1
 		}
-		_ = conn.Close()
-		return int(time.Since(start).Milliseconds())
+		defer conn.Close()
+		if !spec.RelayRTT {
+			return int(time.Since(start).Milliseconds())
+		}
+		return probeTCPRelayRTT(ctx, conn, start)
 	}
 	first := dial()
 	if first > retryThresholdMs && ctx.Err() == nil {
@@ -167,8 +171,44 @@ func probeTCP(ctx context.Context, spec Spec, addr netip.Addr) int {
 	return first
 }
 
+func probeTCPRelayRTT(ctx context.Context, conn net.Conn, start time.Time) int {
+	deadline := start.Add(probeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: probe\r\nConnection: close\r\n\r\n")); err != nil {
+		return -1
+	}
+	var buf [1]byte
+	n, err := conn.Read(buf[:])
+	if ctx.Err() != nil {
+		return -1
+	}
+	if n > 0 || errors.Is(err, io.EOF) {
+		return int(time.Since(start).Milliseconds())
+	}
+	return -1
+}
+
+func customHTTPHostHeader(spec Spec) string {
+	if spec.CustomHost == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(spec.CustomHost); err == nil {
+		return ""
+	}
+	if spec.Port == "" || spec.Port == defaultTCPPort {
+		return spec.CustomHost
+	}
+	return net.JoinHostPort(spec.CustomHost, spec.Port)
+}
+
 func probeHTTP(ctx context.Context, spec Spec, addr netip.Addr) int {
 	tcpNet, _ := networkFamily(spec.V6)
+	hostHeader := customHTTPHostHeader(spec)
 	// Transport 强制按协议族直接拨号目标 IP，URL host 写真实地址（选择器 token
 	// 无法通过 net/url 的 bracket-host 校验），路径取自解析结果。
 	dialContext := func(dialCtx context.Context, _, _ string) (net.Conn, error) {
@@ -193,6 +233,9 @@ func probeHTTP(ctx context.Context, spec Spec, addr netip.Addr) int {
 			"http://"+dialTarget(addr, spec.Port)+spec.Path, nil)
 		if err != nil {
 			return -1
+		}
+		if hostHeader != "" {
+			req.Host = hostHeader
 		}
 		start := time.Now()
 		resp, err := client.Do(req)
