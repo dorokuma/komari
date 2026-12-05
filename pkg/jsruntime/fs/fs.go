@@ -454,10 +454,13 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 	}))
 	setSync("chmodSync", native.Bind(vm, "", 2, func(_ *moejs.Realm, this moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		name := native.String(vm, moejs.Arg(args, 0))
-		mode := uint32(native.Int(vm, moejs.Arg(args, 1)))
+		mode, err := fsChmodMode(vm, moejs.Arg(args, 1))
+		if err != nil {
+			panic(err)
+		}
 		path, err := m.resolveNodePath(name, false)
 		if err == nil {
-			err = m.nodeChmod(path, os.FileMode(mode))
+			err = m.nodeChmod(path, mode)
 		}
 		if err != nil {
 			panic(native.GoError(vm, err))
@@ -739,6 +742,27 @@ func fsWriteMode(vm *moejs.Runtime, options moejs.Value, fallback os.FileMode) o
 		return fallback
 	}
 	return fsMode(vm, options, fallback)
+}
+func fsChmodMode(vm *moejs.Runtime, value moejs.Value) (os.FileMode, error) {
+	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
+		return 0, native.TypeError(vm, "mode must be an integer or octal string")
+	}
+	if value.IsString() {
+		text := native.String(vm, value)
+		mode, err := strconv.ParseUint(text, 8, 32)
+		if err != nil || mode > 0o7777 {
+			return 0, native.TypeError(vm, "invalid chmod mode: %s", text)
+		}
+		return os.FileMode(mode), nil
+	}
+	if !value.IsNumber() {
+		return 0, native.TypeError(vm, "mode must be an integer or octal string")
+	}
+	n := native.Float(vm, value)
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 0o7777 || math.Trunc(n) != n {
+		return 0, native.TypeError(vm, "mode must be an integer in [0, 0o7777]")
+	}
+	return os.FileMode(uint32(n)), nil
 }
 func fsAccessMode(vm *moejs.Runtime, value moejs.Value) int {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {

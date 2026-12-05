@@ -270,6 +270,9 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 		markClosed()
 		_ = cmd.Process.Kill()
 		cancel()
+		_ = stdin.Close()
+		_ = stdoutReader.Close()
+		_ = stderrReader.Close()
 	})
 	if resourceID == 0 {
 		markClosed()
@@ -437,7 +440,7 @@ func childCallback(args []moejs.Value) moejs.Value {
 	}
 	return moejs.Undefined()
 }
-func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *engine.Object, encoding string, closed <-chan struct{}, wg *sync.WaitGroup) {
+func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.ReadCloser, stream *engine.Object, encoding string, closed <-chan struct{}, wg *sync.WaitGroup) {
 	push, _ := checkedFunction(native.Get(vm, stream, "push"))
 	setEncoding, _ := checkedFunction(native.Get(vm, stream, "setEncoding"))
 	if encoding != "" && !native.IsNil(setEncoding) {
@@ -458,17 +461,22 @@ func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *en
 						return pushErr
 					})
 				}) {
-					_, _ = io.Copy(io.Discard, reader)
+					_ = reader.Close()
 					return
 				}
 				select {
 				case <-delivered:
 				case <-closed:
-					_, _ = io.Copy(io.Discard, reader)
+					_ = reader.Close()
 					return
 				}
 			}
 			if err != nil {
+				select {
+				case <-closed:
+					return
+				default:
+				}
 				m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 					_ = m.runtime.RunJob(vm, "child_process stream close", func() error {
 						_, pushErr := native.Call(vm, push, engine.ObjectValue(stream), moejs.Null())

@@ -260,7 +260,10 @@ func (m *Module) prepareFSAsync(vm *moejs.Runtime, name string, arguments []moej
 		}, values: fsNoValues}
 	case "chmod":
 		pathName := native.String(vm, fsArgument(arguments, 0))
-		mode := os.FileMode(native.Int(vm, fsArgument(arguments, 1)))
+		mode, err := fsChmodMode(vm, fsArgument(arguments, 1))
+		if err != nil {
+			panic(err)
+		}
 		return fsAsyncOperation{run: func() (any, error) {
 			path, err := follow(pathName, false)
 			if err == nil {

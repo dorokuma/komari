@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -909,10 +910,10 @@ func TestEvalRemainsInterruptible(t *testing.T) {
 	}
 }
 
-func TestNodeFSWriteStringOptionsPreserveDefaultMode(t *testing.T) {
+func TestNodeFSStringModeAndChmodBounds(t *testing.T) {
 	baseDir := t.TempDir()
 	jsRuntime, err := New(`
-		async function verify() {
+		async function verifyWriteAndChmod() {
 			const fs = require("fs");
 			fs.writeFileSync("write-sync.txt", "ws", "utf8");
 			fs.appendFileSync("append-sync.txt", "a", "utf8");
@@ -920,18 +921,33 @@ func TestNodeFSWriteStringOptionsPreserveDefaultMode(t *testing.T) {
 			await fs.promises.writeFile("write-async.txt", "wa", "utf8");
 			await fs.promises.appendFile("append-async.txt", "a", "utf8");
 			await fs.promises.appendFile("append-async.txt", "a2", "utf8");
+			fs.writeFileSync("chmod-sync.txt", "cs", "utf8");
+			fs.chmodSync("chmod-sync.txt", "0640");
+			await fs.promises.writeFile("chmod-async.txt", "ca", "utf8");
+			await fs.promises.chmod("chmod-async.txt", "0640");
 			return fs.readFileSync("write-sync.txt", "utf8") === "ws" &&
 				fs.readFileSync("append-sync.txt", "utf8") === "as" &&
 				(await fs.promises.readFile("write-async.txt", "utf8")) === "wa" &&
 				(await fs.promises.readFile("append-async.txt", "utf8")) === "aa2";
+		}
+		async function verifyChmodErrors() {
+			const fs = require("fs");
+			for (const bad of ["0999", "invalid", -1, 0o10000, 1.5, null, undefined]) {
+				let syncThrew = false;
+				try { fs.chmodSync("chmod-sync.txt", bad); } catch (e) { syncThrew = e instanceof TypeError; }
+				let asyncThrew = false;
+				try { await fs.promises.chmod("chmod-async.txt", bad); } catch (e) { asyncThrew = e instanceof TypeError; }
+				if (!syncThrew || !asyncThrew) return false;
+			}
+			return true;
 		}
 	`, Options{NodeJS: true, BaseDir: baseDir, Console: io.Discard, Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer jsRuntime.Close()
-	if err := jsRuntime.Call("verify"); err != nil {
-		t.Fatalf("fs write/append with utf8 option failed: %v", err)
+	if err := jsRuntime.Call("verifyWriteAndChmod"); err != nil {
+		t.Fatalf("fs write/append/chmod failed: %v", err)
 	}
 	for _, name := range []string{"write-sync.txt", "append-sync.txt", "write-async.txt", "append-async.txt"} {
 		info, err := os.Stat(filepath.Join(baseDir, name))
@@ -942,9 +958,28 @@ func TestNodeFSWriteStringOptionsPreserveDefaultMode(t *testing.T) {
 			t.Fatalf("%s mode = %04o, want 0600 bits set", name, info.Mode().Perm())
 		}
 	}
+	if runtime.GOOS != "windows" {
+		for _, name := range []string{"chmod-sync.txt", "chmod-async.txt"} {
+			info, err := os.Stat(filepath.Join(baseDir, name))
+			if err != nil {
+				t.Fatalf("stat %s: %v", name, err)
+			}
+			if info.Mode().Perm() != 0o640 {
+				t.Fatalf("%s mode = %04o, want 0640", name, info.Mode().Perm())
+			}
+		}
+	}
+	if err := jsRuntime.Call("verifyChmodErrors"); err != nil {
+		t.Fatalf("expected TypeError on invalid chmod modes: %v", err)
+	}
 }
 
 func TestChildProcessSpawnOrderingAndRuntimeClose(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDir := t.TempDir()
 	jsRuntime, err := New(`
 		async function verifyOrder(command, env) {
 			const { spawn } = require("child_process");
@@ -967,37 +1002,61 @@ func TestChildProcessSpawnOrderingAndRuntimeClose(t *testing.T) {
 			}
 			return true;
 		}
-		function startStream(command, env) {
-			const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, encoding: "utf8" });
+		function startCloseProbe(command, env, isWindows) {
+			const fs = require("fs");
+			const { spawn } = require("child_process");
+			const child = isWindows
+				? spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, encoding: "utf8" })
+				: spawn("sleep 0.5 & echo ready", [], { shell: true, encoding: "utf8" });
+			fs.writeFileSync("child.pid", String(child.pid));
 			return new Promise((resolve, reject) => {
-				child.stdout.once("data", () => {
-					child.stdout.on("data", () => {
-						const until = Date.now() + 2;
-						while (Date.now() < until) {}
-					});
-					resolve(true);
+				let output = "";
+				child.stdout.on("data", (chunk) => {
+					output += chunk;
+					if (isWindows || output.includes("ready")) resolve(true);
 				});
 				child.on("error", reject);
 			});
 		}
-	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 30 * time.Second})
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: baseDir, Console: io.Discard, Timeout: 30 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer jsRuntime.Close()
-	if err := jsRuntime.Call("verifyOrder", os.Args[0], childHelperEnvironment("output")); err != nil {
+	if err := jsRuntime.Call("verifyOrder", exe, childHelperEnvironment("output")); err != nil {
 		t.Fatalf("spawn output ordering failed: %v", err)
 	}
-	if err := jsRuntime.Call("startStream", os.Args[0], childHelperEnvironment("stream")); err != nil {
-		t.Fatalf("start streaming child failed: %v", err)
+	if err := jsRuntime.Call("startCloseProbe", exe, childHelperEnvironment("stream"), runtime.GOOS == "windows"); err != nil {
+		t.Fatalf("start close probe child failed: %v", err)
 	}
-	time.Sleep(5 * time.Millisecond)
+	pidBytes, err := os.ReadFile(filepath.Join(baseDir, "child.pid"))
+	if err != nil {
+		t.Fatalf("read child pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(pidBytes), err)
+	}
 	closed := make(chan struct{})
 	go func() { jsRuntime.Close(); close(closed) }()
 	select {
 	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Runtime.Close blocked while streaming child output")
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Runtime.Close blocked > 200ms while child held stdio pipe")
+	}
+	if runtime.GOOS == "linux" {
+		statPath := filepath.Join("/proc", strconv.Itoa(pid), "stat")
+		deadline := time.Now().Add(150 * time.Millisecond)
+		for {
+			data, err := os.ReadFile(statPath)
+			if os.IsNotExist(err) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("child pid %d still un-reaped after Runtime.Close (err=%v): %s", pid, err, strings.TrimSpace(string(data)))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 }
 
