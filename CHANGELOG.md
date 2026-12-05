@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.7.1] - 2026-12-05
+
+### Fixed
+
+- **JS 运行时文件写入与权限修改模式修复**：修复 `fs.writeFile` / `appendFile`（含同步与 Promise 接口）传入字符串编码选项（如 `"utf8"`）时误将新建文件权限设为 `0000` 导致非 root 环境读写报权限拒绝的问题；同步补齐 `chmod` / `chmodSync` 对八进制字符串模式（如 `"0640"`）与参数范围的校验，并在受限根目录模式下屏蔽特殊权限位。
+- **JS 运行时子进程管道排空与关闭回收修复**：修复 `child_process.spawn` 未等待标准输出/错误管道读完即提前回收进程导致的偶发丢字与 `close` 事件早于 `data` / `end` 乱序问题，并在运行时关闭时主动断开子进程标准流管道，防止后台孙进程继承句柄阻塞直属子进程回收。
+
+### Changed
+
+- **竞态门禁与重编工作流默认分支加固**：将 `pkg/jsruntime` 全子包纳入 `make check` 的 `-race` 竞态检测范围，并将手动重编工作流（`rebuild-release.yml`）的前端默认分支设为上游活跃分支 `radix`。
+
 ## [v1.7.0] - 2026-12-04
 
 ### Added
@@ -52,7 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **探测方式选择器**：`/admin` 延迟监测弹窗新增「探测方式」下拉选项，支持节点反向 Ping、本机直连 IPv4、本机直连 IPv6 三选一。
 - **权限回退与任务生命周期修复**：ICMP 探测需 `CAP_NET_RAW` 权限，权限不足时自动回退 Linux 非特权 datagram ICMP（仍失败时给出一次性授权提示）；删除监测任务时先取消在途探测并刷盘待写队列，再清除指标历史，避免孤儿数据复活。
 
-[Unreleased]: https://github.com/dorokuma/komari/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/dorokuma/komari/compare/v1.7.1...HEAD
+[v1.7.1]: https://github.com/dorokuma/komari/compare/v1.7.0...v1.7.1
 [v1.7.0]: https://github.com/dorokuma/komari/compare/v1.6.2...v1.7.0
 [v1.6.2]: https://github.com/dorokuma/komari/compare/1.6.1-r1...v1.6.2
 [1.6.1-r1]: https://github.com/dorokuma/komari/compare/1.6.1...1.6.1-r1

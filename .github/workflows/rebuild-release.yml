@@ -12,8 +12,9 @@ on:
         required: true
         type: string
       frontend_ref:
-        description: komari-web commit, branch, or tag to build.
+        description: "komari-web branch or tag to build (default: radix; raw commit SHA is not supported by shallow --branch clone)."
         required: true
+        default: radix
         type: string
 
 permissions:

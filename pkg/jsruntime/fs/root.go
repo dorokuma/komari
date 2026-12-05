@@ -287,6 +287,9 @@ func (m *Module) nodeChmod(name string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	if m.nodeFSRoot != nil {
+		mode = mode.Perm()
+	}
 	err = file.Chmod(mode)
 	return errors.Join(nodePathError("chmod", name, err), file.Close())
 }
