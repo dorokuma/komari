@@ -13,6 +13,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -260,7 +261,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 			panic(native.GoError(vm, err))
 		}
 		data := buffer.Bytes(vm, moejs.Arg(args, 1))
-		if err := m.nodeWriteFile(path, data, fsMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
+		if err := m.nodeWriteFile(path, data, fsWriteMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
 			panic(native.GoError(vm, err))
 		}
 		return native.From(vm, moejs.Undefined()), nil
@@ -270,7 +271,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 		if err != nil {
 			panic(native.GoError(vm, err))
 		}
-		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsMode(vm, moejs.Arg(args, 2), 0o666))
+		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsWriteMode(vm, moejs.Arg(args, 2), 0o666))
 		if err == nil {
 			_, writeErr := file.Write(buffer.Bytes(vm, moejs.Arg(args, 1)))
 			err = errors.Join(writeErr, file.Close())
@@ -720,13 +721,24 @@ func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileM
 			return fallback
 		}
 	}
-	if text, ok := native.Export(vm, value).(string); ok {
-		mode, err := strconv.ParseUint(text, 8, 32)
-		if err == nil {
-			return os.FileMode(mode)
+	if value.IsString() {
+		mode, err := strconv.ParseUint(native.String(vm, value), 8, 32)
+		if err != nil {
+			return fallback
 		}
+		return os.FileMode(mode)
 	}
-	return os.FileMode(native.Int(vm, value))
+	n := native.Float(vm, value)
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > math.MaxUint32 {
+		return fallback
+	}
+	return os.FileMode(uint32(n))
+}
+func fsWriteMode(vm *moejs.Runtime, options moejs.Value, fallback os.FileMode) os.FileMode {
+	if native.IsNil(options) || !options.IsObject() {
+		return fallback
+	}
+	return fsMode(vm, options, fallback)
 }
 func fsAccessMode(vm *moejs.Runtime, value moejs.Value) int {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {

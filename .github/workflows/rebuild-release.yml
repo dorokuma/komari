@@ -14,6 +14,7 @@ on:
       frontend_ref:
         description: komari-web commit, branch, or tag to build.
         required: true
+        default: radix
         type: string
 
 permissions:

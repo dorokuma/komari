@@ -234,6 +234,7 @@ func TestAsyncProcessExitZeroIsNotReportedAsFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(80 * time.Millisecond)
+	runtime.Close()
 	if strings.Contains(output.String(), "callback failed") {
 		t.Fatalf("process.exit(0) in a timer was reported as a failure: %s", output.String())
 	}
@@ -261,6 +262,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 		t.Fatalf("request close did not fire after connection failure: %v", err)
 	}
 	time.Sleep(80 * time.Millisecond)
+	runtime.Close()
 	if !strings.Contains(output.String(), "setTimeout callback failed") {
 		t.Fatalf("unhandled request error was not surfaced: %s", output.String())
 	}
@@ -907,6 +909,98 @@ func TestEvalRemainsInterruptible(t *testing.T) {
 	}
 }
 
+func TestNodeFSWriteStringOptionsPreserveDefaultMode(t *testing.T) {
+	baseDir := t.TempDir()
+	jsRuntime, err := New(`
+		async function verify() {
+			const fs = require("fs");
+			fs.writeFileSync("write-sync.txt", "ws", "utf8");
+			fs.appendFileSync("append-sync.txt", "a", "utf8");
+			fs.appendFileSync("append-sync.txt", "s", "utf8");
+			await fs.promises.writeFile("write-async.txt", "wa", "utf8");
+			await fs.promises.appendFile("append-async.txt", "a", "utf8");
+			await fs.promises.appendFile("append-async.txt", "a2", "utf8");
+			return fs.readFileSync("write-sync.txt", "utf8") === "ws" &&
+				fs.readFileSync("append-sync.txt", "utf8") === "as" &&
+				(await fs.promises.readFile("write-async.txt", "utf8")) === "wa" &&
+				(await fs.promises.readFile("append-async.txt", "utf8")) === "aa2";
+		}
+	`, Options{NodeJS: true, BaseDir: baseDir, Console: io.Discard, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jsRuntime.Close()
+	if err := jsRuntime.Call("verify"); err != nil {
+		t.Fatalf("fs write/append with utf8 option failed: %v", err)
+	}
+	for _, name := range []string{"write-sync.txt", "append-sync.txt", "write-async.txt", "append-async.txt"} {
+		info, err := os.Stat(filepath.Join(baseDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if info.Mode().Perm()&0o600 != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600 bits set", name, info.Mode().Perm())
+		}
+	}
+}
+
+func TestChildProcessSpawnOrderingAndRuntimeClose(t *testing.T) {
+	jsRuntime, err := New(`
+		async function verifyOrder(command, env) {
+			const { spawn } = require("child_process");
+			for (let round = 0; round < 8; round++) {
+				const ok = await new Promise((resolve) => {
+					const child = spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, encoding: "utf8" });
+					const events = [];
+					let output = "";
+					child.stdout.on("data", (chunk) => { output += chunk; events.push("data"); });
+					child.stdout.on("end", () => events.push("end"));
+					child.on("close", (code) => {
+						events.push("close");
+						const endIdx = events.indexOf("end");
+						resolve(code === 0 && output.length === 4096 && events[0] === "data" &&
+							endIdx > 0 && events.lastIndexOf("data") < endIdx && endIdx === events.length - 2);
+					});
+					child.on("error", () => resolve(false));
+				});
+				if (!ok) return false;
+			}
+			return true;
+		}
+		function startStream(command, env) {
+			const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, encoding: "utf8" });
+			return new Promise((resolve, reject) => {
+				child.stdout.once("data", () => {
+					child.stdout.on("data", () => {
+						const until = Date.now() + 2;
+						while (Date.now() < until) {}
+					});
+					resolve(true);
+				});
+				child.on("error", reject);
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jsRuntime.Close()
+	if err := jsRuntime.Call("verifyOrder", os.Args[0], childHelperEnvironment("output")); err != nil {
+		t.Fatalf("spawn output ordering failed: %v", err)
+	}
+	if err := jsRuntime.Call("startStream", os.Args[0], childHelperEnvironment("stream")); err != nil {
+		t.Fatalf("start streaming child failed: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() { jsRuntime.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Runtime.Close blocked while streaming child output")
+	}
+}
+
 const childHelperModeEnvironment = "KOMARI_JSRUNTIME_CHILD_HELPER_MODE"
 
 func childHelperEnvironment(mode string) map[string]string {
@@ -928,6 +1022,13 @@ func TestNodeChildProcessHelper(t *testing.T) {
 	case "output":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 4096))
 		os.Exit(0)
+	case "stream":
+		chunk := strings.Repeat("s", 8192)
+		for {
+			if _, err := io.WriteString(os.Stdout, chunk); err != nil {
+				os.Exit(0)
+			}
+		}
 	case "exit":
 		os.Exit(7)
 	case "sleep":
