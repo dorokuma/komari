@@ -50,6 +50,7 @@ jobs:
       - name: Add upstream remote
         run: |
           git remote add upstream https://github.com/komari-monitor/komari.git || true
+          git remote set-url --push upstream DISABLED
           git fetch upstream main
 
       # 唯一检查入口（与本地一致）：增量 gofmt 零差异 + vet + test + race + build-check。
