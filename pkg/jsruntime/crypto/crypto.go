@@ -5,8 +5,7 @@
 // The implementation covers the commonly used subset: hash/HMAC, random
 // generation, PBKDF2/scrypt, symmetric ciphers (AES-CBC/CTR/ECB/GCM and
 // ChaCha20-Poly1305), timing-safe comparison and RSA/ECDSA/Ed25519
-// sign/verify with PEM keys. See the jsruntime README for compatibility
-// notes and known deviations.
+// sign/verify with PEM keys.
 package crypto
 
 import (

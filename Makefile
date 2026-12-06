@@ -15,8 +15,8 @@ check: fmt-check guard-check vet test race build-check
 # 相对基线新增/修改的 .go（含未跟踪新文件），gofmt 必须零差异。
 fmt-check:
 	@base=""; \
-	if git rev-parse --verify -q upstream/main >/dev/null 2>&1; then \
-		base="upstream/main"; \
+	if git rev-parse --verify -q refs/remotes/upstream/main >/dev/null 2>&1; then \
+		base="refs/remotes/upstream/main"; \
 	elif git cat-file -e "$(UPSTREAM_BASE_SHA)^{commit}" 2>/dev/null; then \
 		base="$(UPSTREAM_BASE_SHA)"; \
 	else \
@@ -43,7 +43,7 @@ fmt-check:
 # 守卫检查：若存在 upstream remote，其 pushurl 必须为 DISABLED；defaultTheme 产物不得入 git。
 guard-check:
 	@if git remote | grep -qx upstream; then \
-		push_url="$$(git remote get-url --push upstream 2>/dev/null || true)"; \
+		push_url="$$(git remote get-url --push --all upstream 2>/dev/null || true)"; \
 		if [ "$$push_url" != "DISABLED" ]; then \
 			echo "guard-check: upstream remote 存在但 pushurl 未设为 DISABLED（当前: $$push_url）" >&2; \
 			exit 1; \

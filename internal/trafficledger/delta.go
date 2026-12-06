@@ -23,6 +23,7 @@ func CounterDelta(current, previous int64) int64 {
 // ComputeCounterDelta uses uptime drops to distinguish OS reboots from counter
 // rollback (e.g. virtual NIC removal or filter changes). Legacy agents without
 // uptime fall back to the bounded reset heuristic.
+// Monotonic-first semantics pair with dorokuma/komari-agent --month-rotate=0; do not break.
 func ComputeCounterDelta(current, previous, currentUptime, previousUptime int64) int64 {
 	if current < 0 || previous < 0 || currentUptime < 0 || previousUptime < 0 {
 		return 0
