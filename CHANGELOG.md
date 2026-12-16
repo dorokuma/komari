@@ -12,16 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **JS 运行时网络读协程关闭死锁与连接交接泄漏修复**：修复 `net.Socket` 读协程在运行循环停止后投递的派发任务被丢弃时永久阻塞在 `delivered` 上导致 `readerDone` 不关闭（`DetachSocket` / TLS 升级挂起、协程泄漏）的问题，新增关闭信号通道并在关闭时快速失败，同时把 socket 关闭注册为运行期资源使其先于运行循环终止执行；并修复 `net.Server` 接受连接与 `net.connect` 拨号在 `AddResource` 与 `RunOnLoop` 之间的交接窗口内运行期已关闭或任务被丢弃导致的 FD 泄漏（交接前先挂资源、任务入队失败时释放资源并关闭连接）。
-- **JS 运行时文件注册并发关闭竞态修复**：`fs` 的 `registerFile` 不再在 `AddResource` 可能同步回调关闭器期间持有 `fileMu`，改以 `fileMu` 串行化关闭与发布并用不可变 `fd` 定位，避免并发 `Runtime.Close` 时文件表残留或重复关闭。
+- **JS 运行时文件注册并发关闭竞态修复**：`fs` 的 `registerFile` 改以 `fileMu` 串行化关闭回调与文件表发布（且不跨 `AddResource` 持锁），并以不可变 `fd` 定位，避免并发 `Runtime.Close` 时文件表残留或重复关闭。
 - **JS 运行时 TLS 拨号取消托管**：`tls.connect` 将拨号取消函数注册为运行期资源后再启动握手协程，`Runtime.Close` 可立即中止在途拨号与握手，不再阻塞至超时；运行期已关闭时直接标记 `destroyed` 且不再发起无法追踪的拨号。
-- **JS 运行时 `fetch` 关闭态拦截**：`Close()` 置位关闭标记，关闭后新建请求返回已取消的上下文而不再逃逸取消，并在释放互斥锁后再完成取消传播。
+- **JS 运行时 `fetch` 关闭态拦截**：`Close()` 置位关闭标记，关闭后新建请求在释放互斥锁后立即取消并返回已取消的上下文，避免逃逸取消。
 - **JS 运行时 `require` 原生模块注册表并发读加锁**：`loadNative` 读取 `Registry.native` 时持有与 `RegisterNativeModule` 相同的锁，消除并发读写竞态。
 
 ### Changed
 
 - **重编工作流对齐与 `:latest` 防倒退**：`rebuild-release.yml` 构建矩阵补齐 `linux/loong64`（与 `release.yml` 一致）；推送镜像前查询所派发 tag 的 `Release.isLatest`，仅当其为当前最新正式版时才推进 `ghcr.io/<repo>:latest`，重跑旧版本或预发布 tag 不再回退 `:latest`。
 - **工作流派发输入白名单与前端 Action 加固**：`rebuild-release.yml` 新增 `validate-inputs` 任务对 `release_tag` / `server_ref` / `frontend_ref` 做白名单校验并作为下游任务前置依赖；`build-frontend` Action 改为通过环境变量传参、校验 `ref` / `repository` / `artifact-name` 并以 `--` 分隔 `git clone` 参数，且将 `set -x` 延迟到校验通过之后，避免 xtrace 泄露未校验输入。
-- **仓库门禁与文档精简**：`make check` 新增 `guard-check`（存在 `upstream` remote 时 pushurl 必须为 `DISABLED`，`web/public/defaultTheme/` 不得纳入 git 跟踪），`fmt-check` 基线引用改用 `refs/remotes/upstream/main`；精简代理文档至最小 `AGENTS.md` 并恢复根目录 `README.md` / `README_zh-cn.md`。
+- **仓库门禁与文档精简**：`make check` 新增 `guard-check`（存在 `upstream` remote 时 pushurl 必须为 `DISABLED`，`web/public/defaultTheme/` 不得纳入 git 跟踪），`fmt-check` 基线引用改用 `refs/remotes/upstream/main`；精简代理文档至最小 `AGENTS.md` 并移除冗余子目录文档。
 
 ## [v1.7.1] - 2026-12-05
 
