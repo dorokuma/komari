@@ -201,8 +201,8 @@ func ssrfProtectionEnabled() (bool, error) {
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, err
 	}
-	if err := config.Set(config.SSRFProtectionEnabledKey, false); err != nil {
+	if err := config.Set(config.SSRFProtectionEnabledKey, true); err != nil {
 		return false, err
 	}
-	return false, nil
+	return true, nil
 }

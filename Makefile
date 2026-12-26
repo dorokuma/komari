@@ -16,10 +16,12 @@ check: fmt-check guard-check vet test race build-check
 fmt-check:
 	@base=""; \
 	if git rev-parse --verify -q refs/remotes/upstream/main >/dev/null 2>&1; then \
-		base="refs/remotes/upstream/main"; \
-	elif git cat-file -e "$(UPSTREAM_BASE_SHA)^{commit}" 2>/dev/null; then \
+		base="$$(git merge-base HEAD refs/remotes/upstream/main 2>/dev/null || true)"; \
+	fi; \
+	if [ -z "$$base" ] && git cat-file -e "$(UPSTREAM_BASE_SHA)^{commit}" 2>/dev/null; then \
 		base="$(UPSTREAM_BASE_SHA)"; \
-	else \
+	fi; \
+	if [ -z "$$base" ]; then \
 		echo "fmt-check: 缺少 upstream/main 或上游基线 commit $(UPSTREAM_BASE_SHA)，无法确定增量范围" >&2; exit 1; \
 	fi; \
 	files=$$( { git diff --name-only --diff-filter=d "$$base" -- '*.go'; \

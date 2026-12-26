@@ -18,29 +18,38 @@ func (q *QQ) GetName() string {
 	return "qq"
 }
 
+var qqHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+const maxQQResponseBytes int64 = 1 << 20
+
 func (q *QQ) GetConfiguration() factory.Configuration {
 	return &q.Addition
+}
+
+func (q *QQ) AllowStateMismatch() bool {
+	return q.Addition.AllowRelayStateMismatch
 }
 
 func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 	state := utils.GenerateRandomString(16)
 
 	requestURL := fmt.Sprintf(
-		"%s/connect.php?act=login&appid=%s&appkey=%s&type=%s&redirect_uri=%s",
+		"%s/connect.php?act=login&appid=%s&appkey=%s&type=%s&redirect_uri=%s&state=%s",
 		q.Addition.AggregationURL,
 		url.QueryEscape(q.Addition.AppId),
 		url.QueryEscape(q.Addition.AppKey),
 		url.QueryEscape(q.Addition.LoginType),
 		url.QueryEscape(redirectURI),
+		url.QueryEscape(state),
 	)
 
-	resp, err := http.Get(requestURL)
+	resp, err := qqHTTPClient.Get(requestURL)
 	if err != nil {
 		return "", state
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxQQResponseBytes))
 	if err != nil {
 		return "", state
 	}
@@ -77,6 +86,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 	if _, ok := q.stateCache.Get(state); !ok {
 		return factory.OidcCallback{}, fmt.Errorf("invalid state")
 	}
+	q.stateCache.Delete(state)
 
 	if code == "" {
 		return factory.OidcCallback{}, fmt.Errorf("no authorization code provided")
@@ -91,7 +101,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 		url.QueryEscape(code),
 	)
 
-	resp, err := http.Get(callbackURL)
+	resp, err := qqHTTPClient.Get(callbackURL)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %v", err)
 	}
@@ -101,7 +111,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 		return factory.OidcCallback{}, fmt.Errorf("HTTP request failed with status code: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxQQResponseBytes))
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to read response: %v", err)
 	}

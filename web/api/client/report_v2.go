@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
 	"net"
@@ -23,17 +24,42 @@ import (
 	"github.com/komari-monitor/komari/web/filemanager"
 )
 
+const maxV2RPCBodyBytes int64 = 16 << 20 // 16 MiB
+
+var errRPCBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
+	if r == nil || r.Body == nil {
+		return nil, errors.New("empty request body")
+	}
 	defer r.Body.Close()
+	rawLimit := &io.LimitedReader{R: r.Body, N: maxV2RPCBodyBytes + 1}
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(r.Body)
+		zr, err := gzip.NewReader(rawLimit)
 		if err != nil {
+			if rawLimit.N == 0 {
+				return nil, errRPCBodyTooLarge
+			}
 			return nil, err
 		}
 		defer zr.Close()
-		return io.ReadAll(zr)
+		data, err := io.ReadAll(io.LimitReader(zr, maxV2RPCBodyBytes+1))
+		if int64(len(data)) > maxV2RPCBodyBytes || rawLimit.N == 0 {
+			return nil, errRPCBodyTooLarge
+		}
+		if err != nil {
+			return nil, err
+		}
+		return data, nil
 	}
-	return io.ReadAll(r.Body)
+	data, err := io.ReadAll(rawLimit)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxV2RPCBodyBytes {
+		return nil, errRPCBodyTooLarge
+	}
+	return data, nil
 }
 
 func bindV2Params[T any](raw any, target *T) error {
@@ -138,6 +164,10 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 func UploadV2RPC(c *gin.Context) {
 	bytesBody, err := readMaybeCompressedBody(c.Request)
 	if err != nil {
+		if errors.Is(err, errRPCBodyTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, v2.Error(nil, -32600, "request body too large", err.Error()))
+			return
+		}
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}

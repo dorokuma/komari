@@ -128,6 +128,14 @@ type persistedUploadSession struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
+func isValidUploadSessionID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	parsed, err := uuid.Parse(id)
+	return err == nil && strings.EqualFold(parsed.String(), id)
+}
+
 func uploadSessionPath(id string) string {
 	return filepath.Join("data", ".uploading", ".komari-upload-"+id+".json")
 }
@@ -810,6 +818,10 @@ func acquireUploadSession(id, clientUUID, path string, size, offset int64) (*upl
 		return session, true, nil
 	}
 
+	if !isValidUploadSessionID(id) {
+		return nil, false, ErrUnknownToken
+	}
+
 	uploadMu.Lock()
 	session := uploadSessions[id]
 	uploadMu.Unlock()
@@ -849,7 +861,7 @@ func acquireUploadSession(id, clientUUID, path string, size, offset int64) (*upl
 }
 
 func loadUploadSession(id string) (*persistedUploadSession, error) {
-	if id == "" {
+	if !isValidUploadSessionID(id) {
 		return nil, ErrUnknownToken
 	}
 	data, err := os.ReadFile(uploadSessionPath(id))
@@ -858,6 +870,9 @@ func loadUploadSession(id string) (*persistedUploadSession, error) {
 	}
 	var restored persistedUploadSession
 	if err := json.Unmarshal(data, &restored); err != nil {
+		return nil, ErrUnknownToken
+	}
+	if !strings.EqualFold(restored.ID, id) {
 		return nil, ErrUnknownToken
 	}
 	if time.Now().After(restored.ExpiresAt) {
@@ -922,6 +937,9 @@ func releaseUploadSlotLocked(session *uploadSession) {
 }
 
 func saveUploadSession(session *uploadSession) {
+	if session == nil || !isValidUploadSessionID(session.ID) {
+		return
+	}
 	data, err := json.Marshal(persistedUploadSession{
 		ID:         session.ID,
 		UUID:       session.UUID,
@@ -942,7 +960,7 @@ func saveUploadSession(session *uploadSession) {
 }
 
 func removeUploadSessionState(id string) {
-	if id == "" {
+	if !isValidUploadSessionID(id) {
 		return
 	}
 	_ = os.Remove(uploadSessionPath(id))

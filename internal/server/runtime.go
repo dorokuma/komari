@@ -36,6 +36,8 @@ import (
 var ErrRestartRequested = errors.New("server restart requested")
 
 const (
+	// Bound slowloris / header-stall connections before a request enters Gin.
+	httpReadHeaderTimeout = 10 * time.Second
 	// Give in-flight HTTP requests time to finish before the listener closes.
 	httpShutdownTimeout = 10 * time.Second
 	// Keep an independent budget for report flushing and store teardown. Reusing
@@ -117,7 +119,11 @@ func (a *App) Run() error {
 	// The HTML injector runs outside the hook chain so it sees the final
 	// response: plugin hooks can still rewrite the body, then the registered
 	// head/body fragments are embedded into every text/html page.
-	a.server = &http.Server{Addr: a.listenAddr, Handler: plugin.HTMLInjectHandler(plugin.WrapHandler(a.engine))}
+	a.server = &http.Server{
+		Addr:              a.listenAddr,
+		Handler:           plugin.HTMLInjectHandler(plugin.WrapHandler(a.engine)),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+	}
 	serverErr := make(chan error, 1)
 	logger.Infof("server", "Starting server on %s ...", a.listenAddr)
 	go func() {

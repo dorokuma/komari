@@ -118,7 +118,18 @@ func validatePluginArchive(files []*zip.File) error {
 }
 
 func extractPluginArchive(files []*zip.File, dir string) error {
+	return extractPluginArchiveWithLimits(files, dir, maxPluginFileSize, maxPluginExtractedSize)
+}
+
+func extractPluginArchiveWithLimits(files []*zip.File, dir string, maxFileSize, maxTotalSize int64) error {
+	var totalExtracted int64
 	for _, f := range files {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("plugin archive contains unsupported symlink %q", f.Name)
+		}
+		if strings.ContainsRune(f.Name, 0) || strings.Contains(f.Name, "\\") || strings.HasPrefix(f.Name, "/") || filepath.IsAbs(f.Name) {
+			return fmt.Errorf("plugin archive contains an invalid path %q", f.Name)
+		}
 		path := filepath.Join(dir, f.Name)
 		if !withinDir(path, dir) {
 			return fmt.Errorf("plugin archive contains an invalid path %q", f.Name)
@@ -132,6 +143,11 @@ func extractPluginArchive(files []*zip.File, dir string) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return fmt.Errorf("failed to create directory: %v", err)
 		}
+		remaining := maxTotalSize - totalExtracted
+		limit := maxFileSize
+		if remaining < limit {
+			limit = remaining
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return fmt.Errorf("failed to open archive file: %v", err)
@@ -141,12 +157,29 @@ func extractPluginArchive(files []*zip.File, dir string) error {
 			_ = rc.Close()
 			return fmt.Errorf("failed to create file: %v", err)
 		}
-		_, copyErr := io.Copy(outFile, rc)
-		_ = outFile.Close()
-		_ = rc.Close()
+		written, copyErr := io.Copy(outFile, io.LimitReader(rc, limit+1))
+		outCloseErr := outFile.Close()
+		rcCloseErr := rc.Close()
 		if copyErr != nil {
+			_ = os.Remove(path)
 			return fmt.Errorf("failed to extract file: %v", copyErr)
 		}
+		if outCloseErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("failed to close extracted file: %v", outCloseErr)
+		}
+		if rcCloseErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("failed to finish reading archive file: %v", rcCloseErr)
+		}
+		if written > limit {
+			_ = os.Remove(path)
+			if written > maxFileSize {
+				return fmt.Errorf("plugin file %s exceeds the %d byte limit", f.Name, maxFileSize)
+			}
+			return fmt.Errorf("plugin archive exceeds the %d byte extraction limit", maxTotalSize)
+		}
+		totalExtracted += written
 	}
 	return nil
 }

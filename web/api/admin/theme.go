@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -22,10 +23,17 @@ import (
 )
 
 const (
-	maxThemeArchiveFiles  = 10000
-	maxThemeFileSize      = 128 << 20
-	maxThemeExtractedSize = 512 << 20
-	maxThemeManifestSize  = 1 << 20
+	maxThemeArchiveFiles          = 10000
+	maxThemeFileSize              = 128 << 20
+	maxThemeExtractedSize         = 512 << 20
+	maxThemeManifestSize          = 1 << 20
+	githubReleaseAPITimeout       = 15 * time.Second
+	maxGitHubReleaseMetadataBytes = 4 << 20
+)
+
+var (
+	githubAPIBaseURL = "https://api.github.com"
+	githubHTTPClient = &http.Client{Timeout: githubReleaseAPITimeout}
 )
 
 // ListThemes 列出所有主题
@@ -204,13 +212,35 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("创建主题目录失败: %v", err)
 	}
 
-	// 解压文件到主题目录
-	for _, f := range r.File {
-		path := filepath.Join(themeDir, f.Name)
+	if err := extractThemeArchiveWithLimits(r.File, themeDir, maxThemeFileSize, maxThemeExtractedSize); err != nil {
+		_ = os.RemoveAll(themeDir)
+		return themeInfo, err
+	}
 
-		// 安全检查，防止路径遍历攻击
-		if !strings.HasPrefix(path, filepath.Clean(themeDir)+string(os.PathSeparator)) {
-			continue
+	return themeInfo, nil
+}
+
+func themePathWithinDir(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+func extractThemeArchiveWithLimits(files []*zip.File, themeDir string, maxFileSize, maxTotalSize int64) error {
+	cleanThemeDir := filepath.Clean(themeDir)
+	var totalExtracted int64
+	for _, f := range files {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("主题压缩包包含不支持的符号链接: %s", f.Name)
+		}
+		if strings.ContainsRune(f.Name, 0) || strings.Contains(f.Name, "\\") || strings.HasPrefix(f.Name, "/") || filepath.IsAbs(f.Name) {
+			return fmt.Errorf("主题压缩包包含非法路径: %s", f.Name)
+		}
+		path := filepath.Join(cleanThemeDir, f.Name)
+		if !themePathWithinDir(path, cleanThemeDir) {
+			return fmt.Errorf("主题压缩包包含越界路径: %s", f.Name)
 		}
 
 		if f.FileInfo().IsDir() {
@@ -218,37 +248,65 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 			// built on systems where directory entries end up with 0664 (no
 			// execute bit); reusing that mode makes the directory unreadable
 			// and every subsequent file write inside it fails with EACCES.
-			os.MkdirAll(path, 0o755)
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				return fmt.Errorf("创建目录失败: %v", err)
+			}
 			continue
+		}
+
+		if filepath.Clean(path) == cleanThemeDir {
+			return fmt.Errorf("主题压缩包包含非法文件路径: %s", f.Name)
 		}
 
 		// 创建目录
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return themeInfo, fmt.Errorf("创建目录失败: %v", err)
+			return fmt.Errorf("创建目录失败: %v", err)
 		}
 
-		// 解压文件
+		remaining := maxTotalSize - totalExtracted
+		limit := maxFileSize
+		if remaining < limit {
+			limit = remaining
+		}
+
+		// 解压文件，强制安全权限 0644（剥离特殊位与执行位）
 		rc, err := f.Open()
 		if err != nil {
-			return themeInfo, fmt.Errorf("打开压缩文件失败: %v", err)
+			return fmt.Errorf("打开压缩文件失败: %v", err)
 		}
 
-		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.FileInfo().Mode())
+		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
-			rc.Close()
-			return themeInfo, fmt.Errorf("创建文件失败: %v", err)
+			_ = rc.Close()
+			return fmt.Errorf("创建文件失败: %v", err)
 		}
 
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
+		written, copyErr := io.Copy(outFile, io.LimitReader(rc, limit+1))
+		outCloseErr := outFile.Close()
+		rcCloseErr := rc.Close()
 
-		if err != nil {
-			return themeInfo, fmt.Errorf("解压文件失败: %v", err)
+		if copyErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("解压文件失败: %v", copyErr)
 		}
+		if outCloseErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("关闭解压文件失败: %v", outCloseErr)
+		}
+		if rcCloseErr != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("读取压缩文件失败: %v", rcCloseErr)
+		}
+		if written > limit {
+			_ = os.Remove(path)
+			if written > maxFileSize {
+				return fmt.Errorf("主题文件 %s 超过 %d 字节限制", f.Name, maxFileSize)
+			}
+			return fmt.Errorf("主题解压后总大小超过 %d 字节限制", maxTotalSize)
+		}
+		totalExtracted += written
 	}
-
-	return themeInfo, nil
+	return nil
 }
 
 func validateThemeArchive(files []*zip.File) error {
@@ -328,17 +386,78 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 // 返回:
 //   - 最新release的第一个资源的下载链接
 //   - 错误信息（如果有）
+func isValidGitHubOwner(owner string) bool {
+	if owner == "" || len(owner) > 39 || strings.HasPrefix(owner, "-") || strings.HasSuffix(owner, "-") {
+		return false
+	}
+	for _, r := range owner {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitHubRepo(repo string) bool {
+	if repo == "" || len(repo) > 100 || repo == "." || repo == ".." {
+		return false
+	}
+	for _, r := range repo {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func writeTempThemeZip(data []byte) (string, error) {
+	f, err := os.CreateTemp("", "komari-theme-*.zip")
+	if err != nil {
+		return "", err
+	}
+	tempPath := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return "", err
+	}
+	return tempPath, nil
+}
+
 func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 	if owner == "" || repo == "" {
 		return "", errors.New("GitHub仓库所有者和仓库名称不能为空")
 	}
+	if !isValidGitHubOwner(owner) || !isValidGitHubRepo(repo) {
+		return "", errors.New("GitHub仓库所有者或仓库名称格式无效")
+	}
 
-	// 构建GitHub API URL
-	// 使用GitHub API获取最新release信息
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", owner, repo)
+	// 构建GitHub API URL（经白名单校验 + PathEscape 编码）
+	apiURL := fmt.Sprintf(
+		"%s/repos/%s/%s/releases/latest",
+		strings.TrimRight(githubAPIBaseURL, "/"),
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+	)
 
-	// 发送HTTP GET请求
-	resp, err := http.Get(apiURL)
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("构建GitHub请求失败: %v", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "komari-server")
+
+	// 使用带超时的 HTTP Client 发送请求
+	resp, err := githubHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("获取GitHub release信息失败: %v", err)
 	}
@@ -349,15 +468,22 @@ func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 		return "", fmt.Errorf("获取GitHub release信息失败，HTTP状态码: %d", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubReleaseMetadataBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取GitHub API响应失败: %v", err)
+	}
+	if int64(len(body)) > maxGitHubReleaseMetadataBytes {
+		return "", fmt.Errorf("GitHub API响应体超过 %d 字节限制", maxGitHubReleaseMetadataBytes)
+	}
+
 	// 解析JSON响应
-	// GitHub API返回的JSON包含assets数组，每个asset包含browser_download_url字段
 	var releaseInfo struct {
 		Assets []struct {
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&releaseInfo); err != nil {
+	if err := json.Unmarshal(body, &releaseInfo); err != nil {
 		return "", fmt.Errorf("解析GitHub API响应失败: %v", err)
 	}
 
@@ -366,8 +492,6 @@ func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 		return "", errors.New("GitHub release中没有可下载的资源")
 	}
 
-	// 返回第一个资源的下载链接
-	// 相当于shell命令: curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url"
 	return releaseInfo.Assets[0].BrowserDownloadURL, nil
 }
 
@@ -564,9 +688,9 @@ func UpdateTheme(c *gin.Context) {
 	// 3. 用户提供的新URL下载
 	// 4. 用户提供的GitHub仓库信息，获取最新release下载
 
-	// 临时文件名
-	tempFile := filepath.Join(os.TempDir(), "downloaded_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
+	// 使用随机独占临时文件（0600），避免固定路径竞态与权限泄漏
+	tempFile, err := writeTempThemeZip(themeData)
+	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}
@@ -691,9 +815,9 @@ func ImportTheme(c *gin.Context) {
 		return
 	}
 
-	// 保存到临时文件
-	tempFile := filepath.Join(os.TempDir(), "import_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
+	// 保存到随机独占临时文件（0600），避免固定路径竞态与权限泄漏
+	tempFile, err := writeTempThemeZip(themeData)
+	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}

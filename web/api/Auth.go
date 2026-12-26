@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -152,6 +154,64 @@ func hasTempAccess(c *gin.Context) bool {
 	return err == nil && expireAt >= time.Now().Unix()
 }
 
+const maxClientTokenBodyBytes int64 = 64 << 10
+
+type restoredReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (r *restoredReadCloser) Close() error {
+	if r.closer != nil {
+		return r.closer.Close()
+	}
+	return nil
+}
+
+func isClientTokenBodyPath(rawPath string) bool {
+	if strings.Contains(rawPath, "..") {
+		return false
+	}
+	cleanPath := path.Clean(rawPath)
+	if !strings.HasPrefix(cleanPath, "/api/clients/") {
+		return false
+	}
+	if cleanPath == "/api/clients/register" || strings.HasPrefix(cleanPath, "/api/clients/transfer/") {
+		return false
+	}
+	return true
+}
+
+func shouldExtractClientTokenFromBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.URL == nil {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if !isClientTokenBodyPath(r.URL.Path) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+		return false
+	}
+	if r.ContentLength > maxClientTokenBodyBytes {
+		return false
+	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return false
+		}
+		mediaType = strings.ToLower(mediaType)
+		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+			return false
+		}
+	}
+	return true
+}
+
 func extractClientToken(c *gin.Context) string {
 	if token := c.Query("token"); token != "" {
 		return token
@@ -161,12 +221,16 @@ func extractClientToken(c *gin.Context) string {
 		return token
 	}
 
-	if c.Request.Method != http.MethodGet {
-		bodyBytes, err := io.ReadAll(c.Request.Body)
-		if err != nil {
+	if shouldExtractClientTokenFromBody(c.Request) {
+		origBody := c.Request.Body
+		bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxClientTokenBodyBytes+1))
+		c.Request.Body = &restoredReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+			closer: origBody,
+		}
+		if err != nil || int64(len(bodyBytes)) > maxClientTokenBodyBytes {
 			return ""
 		}
-		c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
 		var body struct {
 			Token string `json:"token"`

@@ -1,6 +1,8 @@
 package plugin
 
 import (
+	"archive/zip"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,5 +189,57 @@ func TestInstallZipAcceptsRelativeIcon(t *testing.T) {
 	}
 	if info.Icon != "icon.svg" || info.Pages[0].Icon != "page.svg" {
 		t.Fatalf("icons = %+v", info)
+	}
+}
+
+func TestExtractPluginArchiveEnforcesStreamingLimitsAndRejectsSymlink(t *testing.T) {
+	zipPath := writePluginZip(t, map[string]string{
+		"a.txt": string(bytes.Repeat([]byte("a"), 512)),
+		"b.txt": string(bytes.Repeat([]byte("b"), 512)),
+	})
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	// Single-file limit exceeded.
+	if err := extractPluginArchiveWithLimits(zr.File, t.TempDir(), 256, 2048); err == nil {
+		t.Fatal("expected single-file extraction limit error")
+	}
+	// Total limit exceeded across multiple files.
+	if err := extractPluginArchiveWithLimits(zr.File, t.TempDir(), 600, 800); err == nil {
+		t.Fatal("expected total extraction limit error")
+	}
+	// Within limits succeeds.
+	okDir := t.TempDir()
+	if err := extractPluginArchiveWithLimits(zr.File, okDir, 600, 1200); err != nil {
+		t.Fatalf("extractPluginArchiveWithLimits unexpected error: %v", err)
+	}
+
+	// Symlink entry rejected.
+	symZip := filepath.Join(t.TempDir(), "sym.zip")
+	f, err := os.Create(symZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	hdr := &zip.FileHeader{Name: "link"}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("/etc/passwd"))
+	_ = zw.Close()
+	_ = f.Close()
+
+	symReader, err := zip.OpenReader(symZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer symReader.Close()
+	if err := extractPluginArchiveWithLimits(symReader.File, t.TempDir(), 1024, 1024); err == nil {
+		t.Fatal("expected symlink entry to be rejected")
 	}
 }

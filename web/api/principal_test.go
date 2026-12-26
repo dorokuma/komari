@@ -271,16 +271,29 @@ func TestExtractClientTokenSources(t *testing.T) {
 			want: "from-auth-query",
 		},
 		{
-			name: "json body on POST",
+			name: "json body on client compat POST",
 			mutate: func(r *http.Request) {
 				r.Method = http.MethodPost
+				r.URL.Path = "/api/clients/v2/rpc"
+				r.Header.Set("Content-Type", "application/json")
 				r.Body = io.NopCloser(strings.NewReader(`{"token":"from-body"}`))
 			},
 			want: "from-body",
 		},
 		{
+			name: "non-client POST path ignores body",
+			mutate: func(r *http.Request) {
+				r.Method = http.MethodPost
+				r.URL.Path = "/api/me"
+				r.Header.Set("Content-Type", "application/json")
+				r.Body = io.NopCloser(strings.NewReader(`{"token":"ignored"}`))
+			},
+			want: "",
+		},
+		{
 			name: "GET ignores body",
 			mutate: func(r *http.Request) {
+				r.URL.Path = "/api/clients/v2/rpc"
 				r.Body = io.NopCloser(strings.NewReader(`{"token":"ignored"}`))
 			},
 			want: "",
@@ -299,10 +312,29 @@ func TestExtractClientTokenSources(t *testing.T) {
 
 // TestExtractClientTokenRestoresBody verifies a handler downstream can still
 // read the body after identity extraction consumed it.
+type countingReadCloser struct {
+	r      io.Reader
+	reads  int64
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.reads += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
 func TestExtractClientTokenRestoresBody(t *testing.T) {
 	const body = `{"token":"from-body","other":"kept"}`
 	c := newIdentityRequest(t, func(r *http.Request) {
 		r.Method = http.MethodPost
+		r.URL.Path = "/api/clients/v2/rpc"
+		r.Header.Set("Content-Type", "application/json")
 		r.Body = io.NopCloser(strings.NewReader(body))
 	})
 	if got := extractClientToken(c); got != "from-body" {
@@ -314,6 +346,82 @@ func TestExtractClientTokenRestoresBody(t *testing.T) {
 	}
 	if string(restored) != body {
 		t.Fatalf("restored body = %q, want %q", restored, body)
+	}
+}
+
+func TestExtractClientTokenSkipsNonClientAndBinaryPathsWithoutReadingBody(t *testing.T) {
+	cases := []struct {
+		name            string
+		path            string
+		contentType     string
+		contentEncoding string
+		contentLength   int64
+	}{
+		{name: "anonymous arbitrary path", path: "/nonexistent/upload", contentType: "application/json", contentLength: -1},
+		{name: "path traversal under clients prefix", path: "/api/clients/../admin/upload", contentType: "application/json", contentLength: -1},
+		{name: "admin upload path", path: "/api/admin/upload/chunk", contentType: "application/octet-stream", contentLength: -1},
+		{name: "client raw transfer stream", path: "/api/clients/transfer/abc", contentType: "application/octet-stream", contentLength: -1},
+		{name: "client register path", path: "/api/clients/register", contentType: "application/json", contentLength: -1},
+		{name: "client gzip body", path: "/api/clients/v2/rpc", contentType: "application/json", contentEncoding: "gzip", contentLength: -1},
+		{name: "client non-json content type", path: "/api/clients/v2/rpc", contentType: "multipart/form-data; boundary=x", contentLength: -1},
+		{name: "client declared oversized body", path: "/api/clients/v2/rpc", contentType: "application/json", contentLength: maxClientTokenBodyBytes + 100},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &countingReadCloser{r: strings.NewReader(`{"token":"should-not-read"}`)}
+			c := newIdentityRequest(t, func(r *http.Request) {
+				r.Method = http.MethodPost
+				r.URL.Path = tc.path
+				r.ContentLength = tc.contentLength
+				if tc.contentType != "" {
+					r.Header.Set("Content-Type", tc.contentType)
+				}
+				if tc.contentEncoding != "" {
+					r.Header.Set("Content-Encoding", tc.contentEncoding)
+				}
+				r.Body = reader
+			})
+			if got := extractClientToken(c); got != "" {
+				t.Fatalf("extractClientToken = %q, want empty", got)
+			}
+			if reader.reads != 0 {
+				t.Fatalf("read %d bytes from body, want 0", reader.reads)
+			}
+		})
+	}
+}
+
+func TestExtractClientTokenBoundsChunkedBodyAndPreservesFullStream(t *testing.T) {
+	oversized := `{"token":"late","pad":"` + strings.Repeat("a", int(maxClientTokenBodyBytes)+4096) + `"}`
+	reader := &countingReadCloser{r: strings.NewReader(oversized)}
+	c := newIdentityRequest(t, func(r *http.Request) {
+		r.Method = http.MethodPost
+		r.URL.Path = "/api/clients/v2/rpc"
+		r.ContentLength = -1
+		r.Header.Set("Content-Type", "application/json")
+		r.Body = reader
+	})
+
+	if got := extractClientToken(c); got != "" {
+		t.Fatalf("oversized body token = %q, want empty", got)
+	}
+	if reader.reads > maxClientTokenBodyBytes+1 {
+		t.Fatalf("extractClientToken read %d bytes, exceeded cap %d", reader.reads, maxClientTokenBodyBytes+1)
+	}
+
+	restored, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		t.Fatalf("read restored stream: %v", err)
+	}
+	if string(restored) != oversized {
+		t.Fatalf("restored stream length = %d, want %d", len(restored), len(oversized))
+	}
+	if err := c.Request.Body.Close(); err != nil {
+		t.Fatalf("close restored body: %v", err)
+	}
+	if !reader.closed {
+		t.Fatal("closing restored body did not close original body")
 	}
 }
 

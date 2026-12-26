@@ -2,16 +2,22 @@ package admin
 
 import (
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/auditlog"
+	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/web/api"
+	"github.com/komari-monitor/komari/web/oauth"
 )
 
 // oauth.go
 // 外部账号绑定/解绑：绑定走 302 重定向，保留为 REST handler（不走 RPC 桥）。
 // OIDC provider 配置的 get/set 已迁移为 RPC2 方法（见 web/rpc/jsonrpc/admin.provider.go）。
+
+const bindingCookieMaxAge = int(oauth.StateTTL / time.Second)
 
 func BindingExternalAccount(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
@@ -20,7 +26,20 @@ func BindingExternalAccount(c *gin.Context) {
 		api.RespondError(c, 500, "No user found: "+err.Error())
 		return
 	}
-	c.SetCookie("binding_external_account", user.UUID, 3600, "/", "", false, true)
+	bindNonce, err := oauth.IssueBindNonce(user.UUID)
+	if err != nil {
+		api.RespondError(c, 500, "Failed to initiate binding: "+err.Error())
+		return
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     "binding_external_account",
+		Value:    bindNonce,
+		Path:     "/",
+		MaxAge:   bindingCookieMaxAge,
+		Secure:   utils.GetScheme(c) == "https",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 	c.Redirect(302, "/api/oauth")
 }
 

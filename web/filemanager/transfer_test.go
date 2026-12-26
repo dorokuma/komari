@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -186,6 +188,58 @@ func TestDownloadChunkSizeRequestUsesSaferCachedValue(t *testing.T) {
 	context.Request = request
 	if got, want := downloadChunkSizeForRequest(context, "client"), int64(4*1024*1024); got != want {
 		t.Fatalf("download chunk size = %d, want %d", got, want)
+	}
+}
+
+func TestUploadSessionRejectsPathTraversalAndPreservesHostJSON(t *testing.T) {
+	resetUploadSessionsForTest()
+	t.Cleanup(resetUploadSessionsForTest)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := t.TempDir()
+	workDir := filepath.Join(tmpRoot, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Create a valid JSON file outside data/.uploading without expires_at.
+	// Before the fix, filepath.Join("data", ".uploading", ".komari-upload-"+id+".json")
+	// folded traversal IDs to this file and deleted it because time.Now().After(time.Time{}) is true.
+	victimPath := filepath.Join(tmpRoot, "victim.json")
+	if err := os.WriteFile(victimPath, []byte(`{"token":"keep-me"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	maliciousIDs := []string{
+		"/../../../victim",
+		"../../../victim",
+		"../victim",
+		"a/b/c",
+		`..\victim`,
+		"not-a-uuid",
+		"urn:uuid:11111111-1111-4111-8111-111111111111",
+		"{11111111-1111-4111-8111-111111111111}",
+	}
+
+	for _, id := range maliciousIDs {
+		if _, _, err := acquireUploadSession(id, "client-a", "", 0, 0); !errors.Is(err, ErrUnknownToken) {
+			t.Fatalf("acquireUploadSession(%q) err = %v, want ErrUnknownToken", id, err)
+		}
+		if _, err := loadUploadSession(id); !errors.Is(err, ErrUnknownToken) {
+			t.Fatalf("loadUploadSession(%q) err = %v, want ErrUnknownToken", id, err)
+		}
+		removeUploadSessionState(id)
+	}
+
+	if _, err := os.Stat(victimPath); err != nil {
+		t.Fatalf("victim JSON file was removed or altered: %v", err)
 	}
 }
 

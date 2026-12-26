@@ -107,29 +107,82 @@ func (l *RestoreLock) SaveUploadedBackup(file io.Reader, filename string) error 
 	return nil
 }
 
-// ValidateArchive checks the backup marker and bounds archive expansion before
-// the startup restore path extracts it into data/.
+// ValidateArchive checks the backup marker, entry path safety, and both header
+// and actual streaming expansion bounds before startup restore extracts it.
 func ValidateArchive(path string) error {
+	return validateArchiveWithLimits(path, maxArchiveEntries, MaxArchiveSize)
+}
+
+func validateArchiveEntryPath(name string, isDir bool) error {
+	if name == "" || strings.ContainsRune(name, 0) || strings.Contains(name, "\\") {
+		return fmt.Errorf("backup archive contains illegal path %q", name)
+	}
+	if strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
+		return fmt.Errorf("backup archive contains absolute path %q", name)
+	}
+	base := filepath.Clean("data")
+	clean := filepath.Clean(name)
+	if !isDir && (clean == "." || clean == "") {
+		return fmt.Errorf("backup archive contains invalid file path %q", name)
+	}
+	target := filepath.Join(base, clean)
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("backup archive contains path traversal entry %q", name)
+	}
+	return nil
+}
+
+func validateArchiveWithLimits(path string, maxEntries int, maxArchiveSize int64) error {
 	reader, err := zip.OpenReader(path)
 	if err != nil {
 		return fmt.Errorf("open backup archive: %w", err)
 	}
 	defer reader.Close()
 
-	if len(reader.File) > maxArchiveEntries {
+	if len(reader.File) > maxEntries {
 		return fmt.Errorf("backup archive has too many files: %d", len(reader.File))
 	}
 
-	var expandedSize uint64
+	var declaredSize uint64
+	var actualSize int64
 	hasMarkup := false
 	for _, entry := range reader.File {
-		if entry.Name == "komari-backup-markup" {
+		if entry.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("backup archive contains unsupported symlink entry %q", entry.Name)
+		}
+		isDir := entry.FileInfo().IsDir()
+		if err := validateArchiveEntryPath(entry.Name, isDir); err != nil {
+			return err
+		}
+		if !isDir && filepath.Clean(entry.Name) == "komari-backup-markup" {
 			hasMarkup = true
 		}
-		if entry.UncompressedSize64 > uint64(MaxArchiveSize) || expandedSize > uint64(MaxArchiveSize)-entry.UncompressedSize64 {
-			return fmt.Errorf("backup archive expands beyond the %d byte limit", MaxArchiveSize)
+		if entry.UncompressedSize64 > uint64(maxArchiveSize) || declaredSize > uint64(maxArchiveSize)-entry.UncompressedSize64 {
+			return fmt.Errorf("backup archive expands beyond the %d byte limit", maxArchiveSize)
 		}
-		expandedSize += entry.UncompressedSize64
+		declaredSize += entry.UncompressedSize64
+		if isDir {
+			continue
+		}
+
+		remaining := maxArchiveSize - actualSize
+		rc, err := entry.Open()
+		if err != nil {
+			return fmt.Errorf("open backup entry %q: %w", entry.Name, err)
+		}
+		written, copyErr := io.Copy(io.Discard, io.LimitReader(rc, remaining+1))
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return fmt.Errorf("read backup entry %q: %w", entry.Name, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close backup entry %q: %w", entry.Name, closeErr)
+		}
+		if written > remaining {
+			return fmt.Errorf("backup archive expands beyond the %d byte limit", maxArchiveSize)
+		}
+		actualSize += written
 	}
 	if !hasMarkup {
 		return fmt.Errorf("invalid backup file: missing komari-backup-markup file")

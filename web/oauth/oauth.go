@@ -1,10 +1,13 @@
 package oauth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"sync"
+	"time"
 
 	"github.com/komari-monitor/komari/database"
 	"github.com/komari-monitor/komari/database/models"
@@ -18,7 +21,152 @@ var (
 	once            = sync.Once{}
 )
 
-const removedCloudflareAccessProvider = "CloudflareAccess"
+const (
+	removedCloudflareAccessProvider = "CloudflareAccess"
+	StateTTL                        = 5 * time.Minute
+	maxPendingOAuthNonces           = 4096
+)
+
+// StateMatchPolicy may be implemented by an OIDC provider whose upstream relay
+// rewrites or drops the OAuth state query parameter. Only providers that
+// explicitly opt in via configuration may bypass strict query-state equality.
+type StateMatchPolicy interface {
+	AllowStateMismatch() bool
+}
+
+type pendingStateEntry struct {
+	providerName string
+	expiresAt    time.Time
+}
+
+type pendingBindEntry struct {
+	userUUID  string
+	expiresAt time.Time
+}
+
+var (
+	stateStoreMu  sync.Mutex
+	pendingStates = make(map[string]pendingStateEntry)
+	pendingBinds  = make(map[string]pendingBindEntry)
+)
+
+// IssueStateNonce records a single-use server-issued OAuth state bound to a
+// specific provider for StateTTL.
+func IssueStateNonce(state, providerName string) {
+	if state == "" || providerName == "" {
+		return
+	}
+	now := time.Now()
+	stateStoreMu.Lock()
+	defer stateStoreMu.Unlock()
+	prunePendingStatesLocked(now)
+	pendingStates[state] = pendingStateEntry{
+		providerName: providerName,
+		expiresAt:    now.Add(StateTTL),
+	}
+}
+
+// ConsumeStateNonce validates and consumes a previously issued OAuth state.
+func ConsumeStateNonce(state, providerName string) bool {
+	if state == "" || providerName == "" {
+		return false
+	}
+	now := time.Now()
+	stateStoreMu.Lock()
+	defer stateStoreMu.Unlock()
+	prunePendingStatesLocked(now)
+	entry, ok := pendingStates[state]
+	if !ok {
+		return false
+	}
+	delete(pendingStates, state)
+	return entry.providerName == providerName && !now.After(entry.expiresAt)
+}
+
+// IssueBindNonce creates a high-entropy, single-use binding nonce bound to
+// userUUID for StateTTL.
+func IssueBindNonce(userUUID string) (string, error) {
+	if userUUID == "" {
+		return "", fmt.Errorf("empty user UUID")
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	nonce := hex.EncodeToString(buf)
+	now := time.Now()
+	stateStoreMu.Lock()
+	defer stateStoreMu.Unlock()
+	prunePendingBindsLocked(now)
+	pendingBinds[nonce] = pendingBindEntry{
+		userUUID:  userUUID,
+		expiresAt: now.Add(StateTTL),
+	}
+	return nonce, nil
+}
+
+// ConsumeBindNonce validates and consumes a single-use binding nonce, returning
+// the bound user UUID.
+func ConsumeBindNonce(nonce string) (string, bool) {
+	if nonce == "" {
+		return "", false
+	}
+	now := time.Now()
+	stateStoreMu.Lock()
+	defer stateStoreMu.Unlock()
+	prunePendingBindsLocked(now)
+	entry, ok := pendingBinds[nonce]
+	if !ok {
+		return "", false
+	}
+	delete(pendingBinds, nonce)
+	if now.After(entry.expiresAt) {
+		return "", false
+	}
+	return entry.userUUID, true
+}
+
+func prunePendingStatesLocked(now time.Time) {
+	for k, v := range pendingStates {
+		if now.After(v.expiresAt) {
+			delete(pendingStates, k)
+		}
+	}
+	for len(pendingStates) >= maxPendingOAuthNonces {
+		var oldestKey string
+		var oldest time.Time
+		for k, v := range pendingStates {
+			if oldestKey == "" || v.expiresAt.Before(oldest) {
+				oldestKey, oldest = k, v.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(pendingStates, oldestKey)
+	}
+}
+
+func prunePendingBindsLocked(now time.Time) {
+	for k, v := range pendingBinds {
+		if now.After(v.expiresAt) {
+			delete(pendingBinds, k)
+		}
+	}
+	for len(pendingBinds) >= maxPendingOAuthNonces {
+		var oldestKey string
+		var oldest time.Time
+		for k, v := range pendingBinds {
+			if oldestKey == "" || v.expiresAt.Before(oldest) {
+				oldestKey, oldest = k, v.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(pendingBinds, oldestKey)
+	}
+}
 
 func CurrentProvider() factory.IOidcProvider {
 	mu.Lock()
