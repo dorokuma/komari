@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.7.3] - 2026-12-26
+
+### Security
+
+- **服务端请求体与超时边界加固**：收窄客户端兼容 token 提取的请求体读取范围（仅客户端 JSON 兼容路径、上限 64KiB 并无损回填请求体），为 `http.Server` 增加 `ReadHeaderTimeout`（10 秒）；`/api/clients/v2/rpc` 对原始请求体与 gzip 解压后请求体均实施 16MiB 硬上限，超限返回 `413`。
+- **文件管理上传会话 ID 规范校验**：`filemanager` 在读取/删除会话文件前强制校验 `upload_id` 为规范 UUID，杜绝路径穿越风险。
+- **OAuth 状态与绑定 Cookie 安全加固**：收紧 OAuth state/binding Cookie 有效期至 300 秒并设置 `SameSite=Lax`，回调处理即刻清除 Cookie；强制服务端签发一次性 state 与 bind nonce，移除 QQ OAuth 无条件 state 匹配绕过逻辑。
+- **备份恢复与 ZIP 解压纵深防护**：备份 `ValidateArchive` 新增路径穿越、符号链接与流式解压校验；`dbcore` 启动期恢复改为暂存目录校验 + 原子切换 + 失败回滚与致命退出，避免损坏库静默启动；`dbcore`、主题与插件 ZIP 解压统一实施流式单文件/总解压上限与安全 `0644` 文件权限。
+- **市场下载与 SSRF 默认防护**：GitHub Release API 拉取新增 owner/repo 白名单校验、`PathEscape`、请求超时与响应体上限；临时主题压缩包改用 `0600` 权限的 `os.CreateTemp`；默认启用 SSRF 防护且不覆盖已有数据库配置。
+
+### Changed
+
+- **增量格式检查基线修正**：`Makefile` 的 `fmt-check` 改为基于 `git merge-base HEAD refs/remotes/upstream/main` 计算增量 Go 文件基线。
+
 ## [v1.7.2] - 2026-12-17
 
 ### Fixed
